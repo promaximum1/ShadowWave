@@ -1,0 +1,137 @@
+package com.shadowwave.music.data
+
+import android.content.Context
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Entity
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.PrimaryKey
+import androidx.room.Query
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import kotlinx.coroutines.flow.Flow
+
+/**
+ * Room index for downloads / liked / playlists — the "small DB" pattern:
+ * sessions and metadata persist across process death; progress is streamed
+ * to the UI as Flows, never polled.
+ */
+
+@Entity(tableName = "downloads", primaryKeys = ["contextId", "trackId"])
+data class DownloadEntity(
+    val contextId: String,
+    val trackId: String,
+    val state: String, // DownloadState.name
+    val progress: Float = 0f,
+    val filePath: String? = null,
+    val sizeBytes: Long = 0L,
+    val downloadedAtMs: Long = 0L,
+    val leaseDays: Int = 30,
+    val quality: String = "Normal"
+)
+
+@Entity(tableName = "liked")
+data class LikedEntity(
+    @PrimaryKey val trackId: String,
+    val likedAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "user_playlists")
+data class UserPlaylistEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "user_playlist_tracks", primaryKeys = ["playlistId", "trackId"])
+data class UserPlaylistTrackEntity(
+    val playlistId: Long,
+    val trackId: String,
+    val position: Int = 0
+)
+
+@Dao
+interface DownloadDao {
+    @Query("SELECT * FROM downloads")
+    fun observeAll(): Flow<List<DownloadEntity>>
+
+    @Query("SELECT * FROM downloads WHERE contextId = :contextId")
+    suspend fun forContext(contextId: String): List<DownloadEntity>
+
+    @Query("SELECT * FROM downloads")
+    suspend fun getAll(): List<DownloadEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: DownloadEntity)
+
+    @Query("UPDATE downloads SET state = :state, progress = :progress WHERE trackId = :trackId")
+    suspend fun updateProgress(trackId: String, state: String, progress: Float)
+
+    @Query(
+        "UPDATE downloads SET state = :state, progress = 1.0, filePath = :path, " +
+            "sizeBytes = :size, downloadedAtMs = :at WHERE trackId = :trackId"
+    )
+    suspend fun markDownloaded(trackId: String, state: String, path: String, size: Long, at: Long)
+
+    @Query("DELETE FROM downloads WHERE contextId = :contextId")
+    suspend fun deleteContext(contextId: String)
+
+    @Query("SELECT COALESCE(SUM(sizeBytes), 0) FROM downloads WHERE state = 'DOWNLOADED'")
+    fun observeDownloadedBytes(): Flow<Long>
+}
+
+@Dao
+interface LibraryDao {
+    @Query("SELECT trackId FROM liked ORDER BY likedAtMs DESC")
+    fun observeLiked(): Flow<List<String>>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun like(entity: LikedEntity)
+
+    @Query("DELETE FROM liked WHERE trackId = :trackId")
+    suspend fun unlike(trackId: String)
+
+    @Query("SELECT * FROM user_playlists ORDER BY createdAtMs DESC")
+    fun observePlaylists(): Flow<List<UserPlaylistEntity>>
+
+    @Insert
+    suspend fun createPlaylist(entity: UserPlaylistEntity): Long
+
+    @Query("SELECT trackId FROM user_playlist_tracks WHERE playlistId = :playlistId ORDER BY position")
+    fun observePlaylistTracks(playlistId: Long): Flow<List<String>>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun addToPlaylist(entity: UserPlaylistTrackEntity)
+
+    @Query("DELETE FROM user_playlist_tracks WHERE playlistId = :playlistId AND trackId = :trackId")
+    suspend fun removeFromPlaylist(playlistId: Long, trackId: String)
+}
+
+@Database(
+    entities = [
+        DownloadEntity::class,
+        LikedEntity::class,
+        UserPlaylistEntity::class,
+        UserPlaylistTrackEntity::class
+    ],
+    version = 1,
+    exportSchema = false
+)
+abstract class ShadowWaveDb : RoomDatabase() {
+    abstract fun downloads(): DownloadDao
+    abstract fun library(): LibraryDao
+
+    companion object {
+        @Volatile private var instance: ShadowWaveDb? = null
+
+        fun get(context: Context): ShadowWaveDb =
+            instance ?: synchronized(this) {
+                instance ?: Room.databaseBuilder(
+                    context.applicationContext,
+                    ShadowWaveDb::class.java,
+                    "shadowwave.db"
+                ).build().also { instance = it }
+            }
+    }
+}
