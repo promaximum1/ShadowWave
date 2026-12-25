@@ -82,7 +82,19 @@ fun ShadowWaveApp(vm: AppViewModel) {
             modifier = Modifier.padding(padding)
         ) {
             composable("home") {
-                HomeScreen(vm) { id -> navController.navigate("playlist/$id") }
+                HomeScreen(
+                    vm = vm,
+                    openPlaylist = { id -> navController.navigate("playlist/$id") },
+                    openDiscover = {
+                        navController.navigate("search") {
+                            popUpTo(navController.graph.findStartDestination().id) {
+                                saveState = true
+                            }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    }
+                )
             }
             composable("search") { SearchScreen(vm) }
             composable("library") {
@@ -90,7 +102,8 @@ fun ShadowWaveApp(vm: AppViewModel) {
                     vm,
                     openPlaylist = { id -> navController.navigate("playlist/$id") },
                     openUserPlaylist = { id -> navController.navigate("userplaylist/$id") },
-                    openLiked = { navController.navigate("liked") }
+                    openLiked = { navController.navigate("liked") },
+                    openImported = { navController.navigate("imported") }
                 )
             }
             composable("settings") { SettingsScreen(vm) }
@@ -125,6 +138,19 @@ fun ShadowWaveApp(vm: AppViewModel) {
                     artSeed = 301,
                     tracks = liked.mapNotNull { Catalog.track(it) },
                     onBack = { navController.popBackStack() }
+                )
+            }
+            composable("imported") {
+                val imported by vm.importedTracks.collectAsState()
+                PlaylistDetailScreen(
+                    vm = vm,
+                    contextId = "imported",
+                    title = "Imported Songs",
+                    description = "Songs imported from online music APIs with artwork.",
+                    artSeed = 409,
+                    tracks = imported,
+                    onBack = { navController.popBackStack() },
+                    onRemoveTrack = { track -> vm.removeImportedTrack(track.id) }
                 )
             }
             composable(

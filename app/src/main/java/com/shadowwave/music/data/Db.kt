@@ -108,22 +108,109 @@ interface LibraryDao {
     suspend fun removeFromPlaylist(playlistId: Long, trackId: String)
 }
 
+@Entity(tableName = "imported_tracks")
+data class ImportedTrackEntity(
+    @PrimaryKey val id: String,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val durationLabel: String,
+    val streamUrl: String,
+    val artSeed: Int,
+    val artworkUrl: String?,
+    val source: String,
+    val remoteId: String?,
+    val importedAtMs: Long = System.currentTimeMillis()
+)
+
+fun ImportedTrackEntity.toTrack(): Track = Track(
+    id = id,
+    title = title,
+    artist = artist,
+    album = album,
+    durationLabel = durationLabel,
+    streamUrl = streamUrl,
+    artSeed = artSeed,
+    artworkUrl = artworkUrl,
+    source = source,
+    remoteId = remoteId
+)
+
+fun Track.toImportedEntity(): ImportedTrackEntity = ImportedTrackEntity(
+    id = id,
+    title = title,
+    artist = artist,
+    album = album,
+    durationLabel = durationLabel,
+    streamUrl = streamUrl,
+    artSeed = artSeed,
+    artworkUrl = artworkUrl,
+    source = source,
+    remoteId = remoteId
+)
+
+@Dao
+interface ImportedTrackDao {
+    @Query("SELECT * FROM imported_tracks ORDER BY importedAtMs DESC")
+    fun observeAll(): Flow<List<ImportedTrackEntity>>
+
+    @Query("SELECT * FROM imported_tracks")
+    suspend fun getAll(): List<ImportedTrackEntity>
+
+    @Query("SELECT * FROM imported_tracks WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): ImportedTrackEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(items: List<ImportedTrackEntity>)
+
+    @Query("DELETE FROM imported_tracks WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM imported_tracks")
+    suspend fun clearAll()
+}
+
 @Database(
     entities = [
         DownloadEntity::class,
         LikedEntity::class,
         UserPlaylistEntity::class,
-        UserPlaylistTrackEntity::class
+        UserPlaylistTrackEntity::class,
+        ImportedTrackEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class ShadowWaveDb : RoomDatabase() {
     abstract fun downloads(): DownloadDao
     abstract fun library(): LibraryDao
+    abstract fun importedTracks(): ImportedTrackDao
 
     companion object {
         @Volatile private var instance: ShadowWaveDb? = null
+
+        private val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `imported_tracks` (
+                        `id` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `artist` TEXT NOT NULL,
+                        `album` TEXT NOT NULL,
+                        `durationLabel` TEXT NOT NULL,
+                        `streamUrl` TEXT NOT NULL,
+                        `artSeed` INTEGER NOT NULL,
+                        `artworkUrl` TEXT,
+                        `source` TEXT NOT NULL,
+                        `remoteId` TEXT,
+                        `importedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
 
         fun get(context: Context): ShadowWaveDb =
             instance ?: synchronized(this) {
@@ -131,7 +218,10 @@ abstract class ShadowWaveDb : RoomDatabase() {
                     context.applicationContext,
                     ShadowWaveDb::class.java,
                     "shadowwave.db"
-                ).build().also { instance = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { instance = it }
             }
     }
 }

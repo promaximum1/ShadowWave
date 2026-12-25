@@ -1,5 +1,9 @@
 package com.shadowwave.music.ui
 
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,13 +23,19 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Lyrics
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Repeat
@@ -39,7 +49,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -47,10 +60,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,10 +75,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.shadowwave.music.data.Catalog
+import com.shadowwave.music.data.MusicApiEngine
+import com.shadowwave.music.data.MusicProvider
+import com.shadowwave.music.data.RemoteMusicRepository
 import com.shadowwave.music.data.Track
 import com.shadowwave.music.domain.DownloadBlocker
 import com.shadowwave.music.domain.RepeatMode
@@ -134,12 +155,40 @@ private fun TrackList(
 fun AddToPlaylistDialog(vm: AppViewModel, track: Track, onDismiss: () -> Unit) {
     val playlists by vm.userPlaylists.collectAsState()
     var newTitle by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    val spotifyUrl = remember(track.id) { RemoteMusicRepository.spotifyTrackUrl(track) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add to playlist") },
+        title = { Text("Track options") },
         text = {
             Column {
                 Text(track.title, style = MaterialTheme.typography.titleMedium)
+                if (spotifyUrl != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ShadowColors.SurfaceRaised)
+                            .clickable {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(spotifyUrl)))
+                                }
+                                onDismiss()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = null,
+                            tint = ShadowColors.Emerald,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text("Play full song in Spotify", color = ShadowColors.Emerald)
+                    }
+                }
                 Spacer(Modifier.height(12.dp))
                 if (playlists.isEmpty()) {
                     Text("No playlists yet. Create one below.", color = ShadowColors.Muted)
@@ -187,52 +236,225 @@ fun AddToPlaylistDialog(vm: AppViewModel, track: Track, onDismiss: () -> Unit) {
 // ---------------------------------------------------------------------------
 
 @Composable
-fun HomeScreen(vm: AppViewModel, openPlaylist: (String) -> Unit) {
+fun HomeScreen(
+    vm: AppViewModel,
+    openPlaylist: (String) -> Unit,
+    openDiscover: () -> Unit = {}
+) {
     var moreTrack by remember { mutableStateOf<Track?>(null) }
     val model by vm.model.collectAsState()
-    Column(Modifier.fillMaxSize()) {
-        Text(
-            "ShadowWave",
-            style = MaterialTheme.typography.displayLarge,
-            color = ShadowColors.Gold,
-            modifier = Modifier.padding(start = 16.dp, top = 24.dp)
-        )
-        Text(
-            "Classic sound, carved in charcoal and gold.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = ShadowColors.Muted,
-            modifier = Modifier.padding(start = 16.dp, bottom = 8.dp)
-        )
-        BlockerBanner(model.downloads.blocker)
-        SectionTitle("Made for the evening")
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            items(Catalog.playlists, key = { it.id }) { playlist ->
-                Card(
-                    onClick = { openPlaylist(playlist.id) },
-                    colors = CardDefaults.cardColors(containerColor = ShadowColors.Surface),
-                    modifier = Modifier.width(168.dp)
+    val allTracks by vm.allTracks.collectAsState()
+    val imported by vm.importedTracks.collectAsState()
+    val catalogSyncing by vm.catalogSyncing.collectAsState()
+    val catalogError by vm.catalogError.collectAsState()
+    val snapshot by vm.playerSnapshot.collectAsState()
+    val liked by vm.likedIds.collectAsState()
+
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, top = 24.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    "ShadowWave",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = ShadowColors.Gold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = openDiscover,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ShadowColors.SurfaceRaised,
+                        contentColor = ShadowColors.Gold
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.testTag("discover_import_button")
                 ) {
-                    Column(Modifier.padding(12.dp)) {
-                        Artwork(playlist.artSeed, playlist.title, 144.dp)
+                    Icon(
+                        Icons.Filled.CloudDownload,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Import", maxLines = 1, softWrap = false)
+                }
+            }
+            Text(
+                "Powered by your live Spotify & online library.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = ShadowColors.Muted,
+                modifier = Modifier.padding(start = 16.dp, bottom = 8.dp)
+            )
+            BlockerBanner(model.downloads.blocker)
+        }
+        if (catalogSyncing && allTracks.isEmpty()) {
+            item {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 48.dp, horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    CircularProgressIndicator(color = ShadowColors.Gold)
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        "Importing songs and cover art...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ShadowColors.Muted
+                    )
+                }
+            }
+        } else if (!catalogError.isNullOrBlank() && allTracks.isEmpty()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = ShadowColors.SurfaceRaised),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 16.dp)
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(
+                            catalogError.orEmpty(),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
                         Spacer(Modifier.height(10.dp))
-                        Text(
-                            playlist.title, style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { vm.syncStarterCatalog(MusicProvider.SPOTIFY) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = ShadowColors.Gold,
+                                    contentColor = Color(0xFF1A1503)
+                                )
+                            ) { Text("Retry Spotify") }
+                            TextButton(
+                                onClick = { vm.syncStarterCatalog(MusicProvider.ITUNES) }
+                            ) { Text("Use iTunes", color = ShadowColors.Emerald) }
+                        }
+                    }
+                }
+            }
+        } else if (allTracks.isEmpty()) {
+            item {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 40.dp, horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        "No songs imported yet.",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = { vm.syncStarterCatalog() },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ShadowColors.Gold,
+                            contentColor = Color(0xFF1A1503)
                         )
-                        Text(
-                            playlist.description, style = MaterialTheme.typography.bodySmall,
-                            color = ShadowColors.Muted, maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                    ) { Text("Sync songs from Spotify") }
+                }
+            }
+        }
+        if (imported.isNotEmpty()) {
+            item {
+                val featuredLabel = if (imported.any { it.source == MusicProvider.SPOTIFY.id }) {
+                    "Featured from Spotify"
+                } else {
+                    "Imported songs"
+                }
+                SectionTitle("$featuredLabel (${imported.size})")
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    itemsIndexed(imported.take(12), key = { _, t -> "card-${t.id}" }) { index, track ->
+                        Card(
+                            onClick = { vm.playTracks(imported, index) },
+                            colors = CardDefaults.cardColors(containerColor = ShadowColors.Surface),
+                            modifier = Modifier.width(148.dp)
+                        ) {
+                            Column(Modifier.padding(10.dp)) {
+                                Artwork(
+                                    seed = track.artSeed,
+                                    title = track.title,
+                                    size = 128.dp,
+                                    imageUrl = track.artworkUrl
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    track.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    track.artist,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ShadowColors.Muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
-        SectionTitle("All tracks")
-        TrackList(vm, Catalog.tracks) { moreTrack = it }
+        if (Catalog.playlists.isNotEmpty()) {
+            item {
+                SectionTitle("Curated playlists")
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    items(Catalog.playlists, key = { it.id }) { playlist ->
+                        Card(
+                            onClick = { openPlaylist(playlist.id) },
+                            colors = CardDefaults.cardColors(containerColor = ShadowColors.Surface),
+                            modifier = Modifier.width(168.dp)
+                        ) {
+                            Column(Modifier.padding(12.dp)) {
+                                Artwork(playlist.artSeed, playlist.title, 144.dp)
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    playlist.title, style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    playlist.description, style = MaterialTheme.typography.bodySmall,
+                                    color = ShadowColors.Muted, maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (allTracks.isNotEmpty()) {
+            item { SectionTitle("All songs (${allTracks.size})") }
+            itemsIndexed(allTracks, key = { _, t -> t.id }) { index, track ->
+                TrackRow(
+                    track = track,
+                    isCurrent = snapshot.currentTrackId == track.id,
+                    isPlaying = snapshot.isPlaying,
+                    downloadState = model.downloads.stateOf(track.id),
+                    downloadProgress = model.downloads.progress[track.id] ?: 0f,
+                    liked = track.id in liked,
+                    onClick = { vm.playTracks(allTracks, index) },
+                    onToggleLike = { vm.toggleLike(track.id) },
+                    onMore = { moreTrack = track }
+                )
+            }
+        }
     }
     moreTrack?.let { AddToPlaylistDialog(vm, it) { moreTrack = null } }
 }
@@ -244,30 +466,236 @@ fun HomeScreen(vm: AppViewModel, openPlaylist: (String) -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchScreen(vm: AppViewModel) {
-    var query by remember { mutableStateOf("") }
+    val provider by vm.searchProvider.collectAsState()
+    val engine by vm.searchEngine.collectAsState()
+    val query by vm.remoteQuery.collectAsState()
+    val remoteResults by vm.remoteResults.collectAsState()
+    val isSearching by vm.remoteSearching.collectAsState()
+    val remoteError by vm.remoteError.collectAsState()
+    val statusNotice by vm.statusNotice.collectAsState()
+    val imported by vm.importedTracks.collectAsState()
+    val importedIds = remember(imported) { imported.map { it.id }.toSet() }
+    val allTracks by vm.allTracks.collectAsState()
+    val snapshot by vm.playerSnapshot.collectAsState()
+    val model by vm.model.collectAsState()
+    val liked by vm.likedIds.collectAsState()
     var moreTrack by remember { mutableStateOf<Track?>(null) }
-    val results = remember(query) { Catalog.search(query) }
-    Column(Modifier.fillMaxSize()) {
-        SectionTitle("Search")
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            placeholder = { Text("Songs, artists, albums") },
-            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-            singleLine = true,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-        )
-        Spacer(Modifier.height(8.dp))
-        if (results.isEmpty()) {
+
+    val quickQueries = remember { listOf("lofi", "jazz", "acoustic", "pop", "bollywood") }
+    val localMatches = remember(query, allTracks) {
+        if (query.isBlank()) emptyList() else Catalog.search(query, imported)
+    }
+
+    LaunchedEffect(Unit) { vm.ensureInitialRemoteLoaded() }
+
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
+        item {
+            SectionTitle("Discover & Import")
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(MusicProvider.entries) { item ->
+                    FilterChip(
+                        selected = provider == item,
+                        onClick = { vm.selectProvider(item) },
+                        label = { Text(item.label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ShadowColors.Gold.copy(alpha = 0.2f),
+                            selectedLabelColor = ShadowColors.Gold
+                        ),
+                        modifier = Modifier.testTag("provider_chip_${item.id}")
+                    )
+                }
+            }
+            if (provider == MusicProvider.MUSIC_API) {
+                Spacer(Modifier.height(6.dp))
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(MusicApiEngine.entries) { eng ->
+                        FilterChip(
+                            selected = engine == eng,
+                            onClick = { vm.selectMusicApiEngine(eng) },
+                            label = { Text(eng.label) },
+                            modifier = Modifier.testTag("engine_chip_${eng.queryValue}")
+                        )
+                    }
+                }
+            }
             Text(
-                "No matches for \"$query\".",
+                provider.subtitle,
+                style = MaterialTheme.typography.bodySmall,
                 color = ShadowColors.Muted,
-                modifier = Modifier.padding(16.dp)
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
             )
-        } else {
-            TrackList(vm, results) { moreTrack = it }
+            OutlinedTextField(
+                value = query,
+                onValueChange = { vm.setRemoteQuery(it) },
+                placeholder = { Text("Search songs, artists, albums") },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                trailingIcon = {
+                    IconButton(
+                        onClick = { vm.searchRemote(query) },
+                        modifier = Modifier.testTag("remote_search_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.Search,
+                            contentDescription = "Run online search",
+                            tint = ShadowColors.Gold
+                        )
+                    }
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { vm.searchRemote(query) }),
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .testTag("search_input")
+            )
+            Spacer(Modifier.height(8.dp))
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(quickQueries) { tag ->
+                    SuggestionChip(
+                        onClick = { vm.searchRemote(tag) },
+                        label = { Text(tag.replaceFirstChar { it.uppercase() }) }
+                    )
+                }
+            }
+        }
+
+        if (!statusNotice.isNullOrBlank()) {
+            item {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(ShadowColors.SurfaceRaised)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        statusNotice.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ShadowColors.Emerald,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { vm.clearStatusNotice() }) {
+                        Text("OK", color = ShadowColors.Gold)
+                    }
+                }
+            }
+        }
+
+        if (isSearching) {
+            item {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(color = ShadowColors.Gold)
+                }
+            }
+        } else if (!remoteError.isNullOrBlank()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = ShadowColors.SurfaceRaised),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text(
+                            remoteError.orEmpty(),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { vm.searchRemote(query) }) {
+                                Text("Retry", color = ShadowColors.Gold)
+                            }
+                            if (provider != MusicProvider.ITUNES) {
+                                TextButton(onClick = { vm.selectProvider(MusicProvider.ITUNES) }) {
+                                    Text("Try iTunes", color = ShadowColors.Emerald)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (remoteResults.isNotEmpty()) {
+            item {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "${remoteResults.size} online songs",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Button(
+                        onClick = { vm.importAllResults() },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ShadowColors.Gold,
+                            contentColor = Color(0xFF1A1503)
+                        ),
+                        modifier = Modifier.testTag("import_all_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.CloudDownload,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Import all", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            itemsIndexed(remoteResults, key = { _, t -> "remote-${t.id}" }) { index, track ->
+                TrackRow(
+                    track = track,
+                    isCurrent = snapshot.currentTrackId == track.id,
+                    isPlaying = snapshot.isPlaying,
+                    downloadState = model.downloads.stateOf(track.id),
+                    downloadProgress = model.downloads.progress[track.id] ?: 0f,
+                    liked = track.id in liked,
+                    onClick = { vm.playTracks(remoteResults, index) },
+                    onToggleLike = { vm.toggleLike(track.id) },
+                    onMore = { moreTrack = track },
+                    showImportAction = true,
+                    isImported = track.id in importedIds,
+                    onImport = { vm.importTrack(track) }
+                )
+            }
+        }
+
+        if (localMatches.isNotEmpty()) {
+            item { SectionTitle("In your library (${localMatches.size})") }
+            itemsIndexed(localMatches, key = { _, t -> "local-${t.id}" }) { index, track ->
+                TrackRow(
+                    track = track,
+                    isCurrent = snapshot.currentTrackId == track.id,
+                    isPlaying = snapshot.isPlaying,
+                    downloadState = model.downloads.stateOf(track.id),
+                    downloadProgress = model.downloads.progress[track.id] ?: 0f,
+                    liked = track.id in liked,
+                    onClick = { vm.playTracks(localMatches, index) },
+                    onToggleLike = { vm.toggleLike(track.id) },
+                    onMore = { moreTrack = track }
+                )
+            }
         }
     }
     moreTrack?.let { AddToPlaylistDialog(vm, it) { moreTrack = null } }
@@ -282,10 +710,12 @@ fun LibraryScreen(
     vm: AppViewModel,
     openPlaylist: (String) -> Unit,
     openUserPlaylist: (Long) -> Unit,
-    openLiked: () -> Unit
+    openLiked: () -> Unit,
+    openImported: () -> Unit = {}
 ) {
     val model by vm.model.collectAsState()
     val liked by vm.likedIds.collectAsState()
+    val imported by vm.importedTracks.collectAsState()
     val userPlaylists by vm.userPlaylists.collectAsState()
     var showCreate by remember { mutableStateOf(false) }
     var newTitle by remember { mutableStateOf("") }
@@ -315,6 +745,49 @@ fun LibraryScreen(
                     Text("Liked Songs", style = MaterialTheme.typography.titleMedium)
                     Text("${liked.size} songs", color = ShadowColors.Muted,
                         style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+        item {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { openImported() }
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .testTag("library_imported_row"),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val latestArt = imported.firstOrNull()?.artworkUrl
+                if (!latestArt.isNullOrBlank()) {
+                    Artwork(
+                        seed = 409,
+                        title = "Imported",
+                        size = 56.dp,
+                        imageUrl = latestArt
+                    )
+                } else {
+                    Box(
+                        Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ShadowColors.SurfaceRaised),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Filled.LibraryMusic,
+                            contentDescription = null,
+                            tint = ShadowColors.Gold
+                        )
+                    }
+                }
+                Spacer(Modifier.width(14.dp))
+                Column {
+                    Text("Imported Songs", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "${imported.size} songs from online APIs",
+                        color = ShadowColors.Muted,
+                        style = MaterialTheme.typography.bodySmall
+                    )
                 }
             }
         }
@@ -355,29 +828,31 @@ fun LibraryScreen(
                 Text(playlist.title, style = MaterialTheme.typography.titleMedium)
             }
         }
-        item { SectionTitle("ShadowWave playlists") }
-        items(Catalog.playlists, key = { it.id }) { playlist ->
-            val downloaded = model.downloads.contextProgress(playlist.id)
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clickable { openPlaylist(playlist.id) }
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Artwork(playlist.artSeed, playlist.title, 56.dp)
-                Spacer(Modifier.width(14.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(playlist.title, style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "${playlist.trackIds.size} songs" +
-                            if (downloaded > 0f) " • ${(downloaded * 100).toInt()}% downloaded" else "",
-                        color = ShadowColors.Muted, style = MaterialTheme.typography.bodySmall
-                    )
-                }
-                if (downloaded >= 1f) {
-                    Icon(Icons.Filled.CheckCircle, contentDescription = "Downloaded",
-                        tint = ShadowColors.Emerald)
+        if (Catalog.playlists.isNotEmpty()) {
+            item { SectionTitle("ShadowWave playlists") }
+            items(Catalog.playlists, key = { it.id }) { playlist ->
+                val downloaded = model.downloads.contextProgress(playlist.id)
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { openPlaylist(playlist.id) }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Artwork(playlist.artSeed, playlist.title, 56.dp)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(playlist.title, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "${playlist.trackIds.size} songs" +
+                                if (downloaded > 0f) " • ${(downloaded * 100).toInt()}% downloaded" else "",
+                            color = ShadowColors.Muted, style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    if (downloaded >= 1f) {
+                        Icon(Icons.Filled.CheckCircle, contentDescription = "Downloaded",
+                            tint = ShadowColors.Emerald)
+                    }
                 }
             }
         }
@@ -433,7 +908,7 @@ fun PlaylistDetailScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onBack) {
-                Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
         }
         Column(
@@ -442,7 +917,12 @@ fun PlaylistDetailScreen(
                 .padding(horizontal = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Artwork(artSeed, title, 180.dp)
+            Artwork(
+                seed = artSeed,
+                title = title,
+                size = 180.dp,
+                imageUrl = tracks.firstOrNull { !it.artworkUrl.isNullOrBlank() }?.artworkUrl
+            )
             Spacer(Modifier.height(14.dp))
             Text(title, style = MaterialTheme.typography.headlineMedium)
             if (description.isNotBlank()) {
@@ -531,35 +1011,54 @@ fun NowPlayingScreen(vm: AppViewModel, onBack: () -> Unit) {
     val snapshot by vm.playerSnapshot.collectAsState()
     val model by vm.model.collectAsState()
     val liked by vm.likedIds.collectAsState()
+    val lyricsLoading by vm.lyricsLoading.collectAsState()
+    val lyricsText by vm.lyricsText.collectAsState()
+    val lyricsError by vm.lyricsError.collectAsState()
+    var showLyrics by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     val track = snapshot.currentTrackId?.let { Catalog.track(it) }
+    val spotifyUrl = remember(track?.id) { track?.let { RemoteMusicRepository.spotifyTrackUrl(it) } }
 
     Column(
         Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = 8.dp)
     ) {
-        Row(Modifier.padding(top = 8.dp)) {
+        Row {
             IconButton(onClick = onBack) {
-                Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
         }
         if (track == null) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxWidth().padding(vertical = 120.dp), contentAlignment = Alignment.Center) {
                 Text("Nothing playing yet.", color = ShadowColors.Muted)
             }
             return@Column
         }
         Spacer(Modifier.height(12.dp))
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Artwork(track.artSeed, track.title, 300.dp)
+            Artwork(
+                seed = track.artSeed,
+                title = track.title,
+                size = 280.dp,
+                imageUrl = track.artworkUrl
+            )
         }
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(20.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(track.title, style = MaterialTheme.typography.headlineMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(track.artist, color = ShadowColors.Muted,
                     style = MaterialTheme.typography.bodyMedium)
+                if (track.source == MusicProvider.SPOTIFY.id || track.source == MusicProvider.ITUNES.id) {
+                    Text(
+                        "30s preview audio",
+                        color = ShadowColors.Gold,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
             }
             DownloadBadge(
                 model.downloads.stateOf(track.id),
@@ -572,10 +1071,18 @@ fun NowPlayingScreen(vm: AppViewModel, onBack: () -> Unit) {
                 )
             }
         }
-        Spacer(Modifier.height(16.dp))
+        if (!snapshot.lastError.isNullOrBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                snapshot.lastError.orEmpty(),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+        Spacer(Modifier.height(12.dp))
         val duration = snapshot.durationMs.coerceAtLeast(1L)
         Slider(
-            value = snapshot.positionMs.toFloat() / duration,
+            value = (snapshot.positionMs.toFloat() / duration).coerceIn(0f, 1f),
             onValueChange = { vm.seekTo((it * duration).toLong()) },
             colors = SliderDefaults.colors(
                 thumbColor = ShadowColors.Gold,
@@ -633,6 +1140,94 @@ fun NowPlayingScreen(vm: AppViewModel, onBack: () -> Unit) {
                 )
             }
         }
+        Spacer(Modifier.height(20.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)
+        ) {
+            Button(
+                onClick = {
+                    showLyrics = true
+                    vm.loadLyricsFor(track)
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ShadowColors.SurfaceRaised,
+                    contentColor = ShadowColors.Gold
+                ),
+                modifier = Modifier.testTag("lyrics_button")
+            ) {
+                Icon(Icons.Filled.Lyrics, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Lyrics", maxLines = 1, softWrap = false)
+            }
+            if (spotifyUrl != null) {
+                Button(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(spotifyUrl)))
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ShadowColors.Emerald,
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.testTag("open_in_spotify_button")
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Open Spotify", maxLines = 1, softWrap = false)
+                }
+            }
+        }
+    }
+
+    if (showLyrics && track != null) {
+        AlertDialog(
+            onDismissRequest = {
+                showLyrics = false
+                vm.clearLyrics()
+            },
+            title = { Text("${track.title} — Lyrics") },
+            text = {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(320.dp)
+                ) {
+                    when {
+                        lyricsLoading -> Box(
+                            Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) { CircularProgressIndicator(color = ShadowColors.Gold) }
+                        !lyricsText.isNullOrBlank() -> Column(
+                            Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            Text(
+                                lyricsText.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        else -> Text(
+                            lyricsError ?: "No lyrics found.",
+                            color = ShadowColors.Muted
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showLyrics = false
+                    vm.clearLyrics()
+                }) { Text("Close", color = ShadowColors.Gold) }
+            }
+        )
     }
 }
 
@@ -791,7 +1386,12 @@ fun MiniPlayer(vm: AppViewModel, onOpen: () -> Unit) {
             Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Artwork(track.artSeed, track.title, 44.dp)
+            Artwork(
+                seed = track.artSeed,
+                title = track.title,
+                size = 44.dp,
+                imageUrl = track.artworkUrl
+            )
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(track.title, style = MaterialTheme.typography.titleMedium,

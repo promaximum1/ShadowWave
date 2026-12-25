@@ -4,7 +4,9 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.shadowwave.music.data.Catalog
+import com.shadowwave.music.data.RemoteMusicRepository
 import com.shadowwave.music.data.ShadowWaveDb
+import com.shadowwave.music.data.toTrack
 import com.shadowwave.music.domain.DownloadState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -24,8 +26,11 @@ class DownloadWorker(
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val trackId = inputData.getString(KEY_TRACK_ID) ?: return@withContext Result.failure()
-        val track = Catalog.track(trackId) ?: return@withContext Result.failure()
-        val dao = ShadowWaveDb.get(applicationContext).downloads()
+        val db = ShadowWaveDb.get(applicationContext)
+        val track = Catalog.track(trackId)
+            ?: db.importedTracks().getById(trackId)?.toTrack()
+            ?: return@withContext Result.failure()
+        val dao = db.downloads()
 
         val partial = Storage.partialFile(applicationContext, trackId)
         val target = Storage.offlineFile(applicationContext, trackId)
@@ -37,10 +42,16 @@ class DownloadWorker(
             return@withContext Result.success()
         }
 
+        val resolvedUrl = RemoteMusicRepository.resolveStreamUrl(track)
+        if (resolvedUrl.isNullOrBlank() || resolvedUrl.contains(".m3u8", ignoreCase = true)) {
+            dao.updateProgress(trackId, DownloadState.FAILED.name, 0f)
+            return@withContext Result.failure()
+        }
+
         dao.updateProgress(trackId, DownloadState.DOWNLOADING.name, 0f)
         try {
             val existing = if (partial.exists()) partial.length() else 0L
-            val conn = (URL(track.streamUrl).openConnection() as HttpURLConnection).apply {
+            val conn = (URL(resolvedUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 if (existing > 0) setRequestProperty("Range", "bytes=$existing-")

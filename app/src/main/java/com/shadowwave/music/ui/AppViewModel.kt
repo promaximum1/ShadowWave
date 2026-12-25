@@ -7,10 +7,16 @@ import androidx.lifecycle.viewModelScope
 import com.shadowwave.music.data.Catalog
 import com.shadowwave.music.data.DownloadEntity
 import com.shadowwave.music.data.LikedEntity
+import com.shadowwave.music.data.MusicApiEngine
+import com.shadowwave.music.data.MusicProvider
+import com.shadowwave.music.data.RemoteMusicRepository
+import com.shadowwave.music.data.RemoteSearchResult
 import com.shadowwave.music.data.ShadowWaveDb
 import com.shadowwave.music.data.Track
 import com.shadowwave.music.data.UserPlaylistEntity
 import com.shadowwave.music.data.UserPlaylistTrackEntity
+import com.shadowwave.music.data.toImportedEntity
+import com.shadowwave.music.data.toTrack
 import com.shadowwave.music.domain.AppModel
 import com.shadowwave.music.domain.DownloadState
 import com.shadowwave.music.domain.Effect
@@ -26,13 +32,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 /**
  * Owns the Mobius loop: UI dispatches Events, [update] produces a new Model
  * plus Effects, effects are executed here (player / download engine).
- * Room Flows feed download/liked/playlist state back in as observations.
+ * Room Flows feed download/liked/playlist/imported track state back in.
  */
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -55,6 +62,59 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val userPlaylists: StateFlow<List<UserPlaylistEntity>> = db.library().observePlaylists()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    val importedTracks: StateFlow<List<Track>> = db.importedTracks().observeAll()
+        .map { rows -> rows.map { it.toTrack() } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val allTracks: StateFlow<List<Track>> = importedTracks
+        .map { imported -> (imported + Catalog.tracks).distinctBy { it.id } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, Catalog.tracks)
+
+    // -- Remote discovery state ----------------------------------------------
+    private val _searchProvider = MutableStateFlow(
+        if (RemoteMusicRepository.hasSpotifyCredentials()) MusicProvider.SPOTIFY
+        else MusicProvider.ITUNES
+    )
+    val searchProvider: StateFlow<MusicProvider> = _searchProvider
+
+    private val _searchEngine = MutableStateFlow(MusicApiEngine.GAAMA)
+    val searchEngine: StateFlow<MusicApiEngine> = _searchEngine
+
+    private val _remoteQuery = MutableStateFlow("lofi")
+    val remoteQuery: StateFlow<String> = _remoteQuery
+
+    private val _remoteResults = MutableStateFlow<List<Track>>(emptyList())
+    val remoteResults: StateFlow<List<Track>> = _remoteResults
+
+    private val _remoteSearching = MutableStateFlow(false)
+    val remoteSearching: StateFlow<Boolean> = _remoteSearching
+
+    private val _remoteError = MutableStateFlow<String?>(null)
+    val remoteError: StateFlow<String?> = _remoteError
+
+    private val _statusNotice = MutableStateFlow<String?>(null)
+    val statusNotice: StateFlow<String?> = _statusNotice
+
+    private val _catalogSyncing = MutableStateFlow(false)
+    val catalogSyncing: StateFlow<Boolean> = _catalogSyncing
+
+    private val _catalogError = MutableStateFlow<String?>(null)
+    val catalogError: StateFlow<String?> = _catalogError
+
+    private val _lyricsLoading = MutableStateFlow(false)
+    val lyricsLoading: StateFlow<Boolean> = _lyricsLoading
+
+    private val _lyricsText = MutableStateFlow<String?>(null)
+    val lyricsText: StateFlow<String?> = _lyricsText
+
+    private val _lyricsError = MutableStateFlow<String?>(null)
+    val lyricsError: StateFlow<String?> = _lyricsError
+
+    private var activeQueue: List<Track> = emptyList()
+    private var activeQueueIndex: Int = -1
+
+    private val _hasLoadedInitialRemote = MutableStateFlow(false)
+
     private val player = PlayerController(app) { trackId ->
         engine.offlineFileIfPlayable(trackId, downloads.value)
     }
@@ -68,6 +128,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             while (true) {
                 player.publish()
                 delay(500)
+            }
+        }
+        // Mirror persisted imported tracks into Catalog lookup registry and auto-sync Spotify if empty.
+        viewModelScope.launch {
+            val existing = db.importedTracks().getAll()
+            if (existing.isEmpty()) {
+                syncStarterCatalog()
+            } else {
+                Catalog.registerTracks(existing.map { it.toTrack() })
+            }
+            importedTracks.collect { rows ->
+                if (rows.isNotEmpty()) Catalog.registerTracks(rows)
             }
         }
         // Mirror Room download rows into the Mobius model.
@@ -119,14 +191,221 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // -- Remote discovery & import -------------------------------------------
+
+    fun syncStarterCatalog(
+        provider: MusicProvider = if (RemoteMusicRepository.hasSpotifyCredentials()) {
+            MusicProvider.SPOTIFY
+        } else {
+            MusicProvider.ITUNES
+        }
+    ) {
+        if (_catalogSyncing.value) return
+        _catalogSyncing.value = true
+        _catalogError.value = null
+        viewModelScope.launch {
+            when (val result = RemoteMusicRepository.fetchStarterCatalog(provider)) {
+                is RemoteSearchResult.Success -> {
+                    Catalog.registerTracks(result.tracks)
+                    db.importedTracks().upsertAll(result.tracks.map { it.toImportedEntity() })
+                    _catalogError.value = null
+                    _statusNotice.value = "Imported ${result.tracks.size} tracks from ${provider.label}."
+                }
+                is RemoteSearchResult.Error -> {
+                    _catalogError.value = result.message
+                }
+            }
+            _catalogSyncing.value = false
+        }
+    }
+
+    fun ensureInitialRemoteLoaded() {
+        if (_hasLoadedInitialRemote.value) return
+        _hasLoadedInitialRemote.value = true
+        searchRemote(_remoteQuery.value)
+    }
+
+    fun setRemoteQuery(value: String) {
+        _remoteQuery.value = value
+    }
+
+    fun selectProvider(provider: MusicProvider) {
+        _searchProvider.value = provider
+        _remoteError.value = null
+        if (_remoteQuery.value.isNotBlank()) {
+            searchRemote(_remoteQuery.value, provider, _searchEngine.value)
+        }
+    }
+
+    fun selectMusicApiEngine(engine: MusicApiEngine) {
+        _searchEngine.value = engine
+        if (_searchProvider.value == MusicProvider.MUSIC_API && _remoteQuery.value.isNotBlank()) {
+            searchRemote(_remoteQuery.value, MusicProvider.MUSIC_API, engine)
+        }
+    }
+
+    fun searchRemote(
+        query: String = _remoteQuery.value,
+        provider: MusicProvider = _searchProvider.value,
+        engine: MusicApiEngine = _searchEngine.value
+    ) {
+        _remoteQuery.value = query
+        _remoteError.value = null
+        _statusNotice.value = null
+        _remoteSearching.value = true
+        viewModelScope.launch {
+            when (val result = RemoteMusicRepository.search(provider, query, engine)) {
+                is RemoteSearchResult.Success -> {
+                    _remoteResults.value = result.tracks
+                    _remoteError.value = null
+                }
+                is RemoteSearchResult.Error -> {
+                    _remoteResults.value = emptyList()
+                    _remoteError.value = result.message
+                }
+            }
+            _remoteSearching.value = false
+        }
+    }
+
+    fun importTrack(track: Track) {
+        viewModelScope.launch {
+            val resolved = if (track.streamUrl.isBlank()) {
+                val url = RemoteMusicRepository.resolveStreamUrl(track)
+                if (url.isNullOrBlank()) {
+                    _statusNotice.value = "Could not resolve audio stream for ${track.title}."
+                    track
+                } else {
+                    track.copy(streamUrl = url)
+                }
+            } else {
+                track
+            }
+            Catalog.registerTracks(listOf(resolved))
+            db.importedTracks().upsertAll(listOf(resolved.toImportedEntity()))
+            _remoteResults.value = _remoteResults.value.map {
+                if (it.id == resolved.id) resolved else it
+            }
+            _statusNotice.value = "Imported \"${resolved.title}\""
+        }
+    }
+
+    fun importAllResults() {
+        val batch = _remoteResults.value
+        if (batch.isEmpty()) return
+        viewModelScope.launch {
+            Catalog.registerTracks(batch)
+            db.importedTracks().upsertAll(batch.map { it.toImportedEntity() })
+            _statusNotice.value = "Imported ${batch.size} songs with artwork to your library."
+        }
+    }
+
+    fun removeImportedTrack(trackId: String) {
+        viewModelScope.launch {
+            db.importedTracks().deleteById(trackId)
+        }
+    }
+
+    fun clearStatusNotice() {
+        _statusNotice.value = null
+    }
+
+    fun loadLyricsFor(track: Track) {
+        _lyricsLoading.value = true
+        _lyricsText.value = null
+        _lyricsError.value = null
+        viewModelScope.launch {
+            when (val res = RemoteMusicRepository.fetchLyrics(track)) {
+                is RemoteMusicRepository.LyricsResult.Found -> {
+                    _lyricsText.value = res.text
+                    _lyricsError.value = null
+                }
+                is RemoteMusicRepository.LyricsResult.Missing -> {
+                    _lyricsText.value = null
+                    _lyricsError.value = res.message
+                }
+            }
+            _lyricsLoading.value = false
+        }
+    }
+
+    fun clearLyrics() {
+        _lyricsLoading.value = false
+        _lyricsText.value = null
+        _lyricsError.value = null
+    }
+
     // -- Convenience actions used by screens ---------------------------------
 
-    fun playTracks(tracks: List<Track>, startIndex: Int) =
-        dispatch(Event.PlayQueue(tracks.map { it.id }, startIndex))
+    fun playTracks(tracks: List<Track>, startIndex: Int) {
+        if (tracks.isEmpty()) return
+        val safeIndex = startIndex.coerceIn(0, tracks.lastIndex)
+        activeQueue = tracks
+        activeQueueIndex = safeIndex
+        Catalog.registerTracks(tracks)
+        val clicked = tracks[safeIndex]
+        if (clicked.streamUrl.isBlank()) {
+            _statusNotice.value = "Resolving audio for \"${clicked.title}\"..."
+            viewModelScope.launch {
+                val resolvedUrl = RemoteMusicRepository.resolveStreamUrl(clicked)
+                if (resolvedUrl.isNullOrBlank()) {
+                    _statusNotice.value = "No playable preview available for \"${clicked.title}\"."
+                    return@launch
+                }
+                val updated = clicked.copy(streamUrl = resolvedUrl)
+                Catalog.registerTracks(listOf(updated))
+                val patchedList = activeQueue.toMutableList().apply {
+                    val idx = indexOfFirst { it.id == updated.id }
+                    if (idx >= 0) set(idx, updated)
+                }
+                activeQueue = patchedList
+                if (importedTracks.value.any { it.id == updated.id }) {
+                    db.importedTracks().upsertAll(listOf(updated.toImportedEntity()))
+                }
+                _statusNotice.value = null
+                dispatch(Event.PlayQueue(patchedList.map { it.id }, safeIndex))
+            }
+            return
+        }
+        dispatch(Event.PlayQueue(tracks.map { it.id }, safeIndex))
+    }
 
     fun togglePlayPause() = dispatch(Event.TogglePlayPause)
-    fun next() = dispatch(Event.Next)
-    fun previous() = dispatch(Event.Previous)
+
+    fun next() {
+        val currentIdx = currentQueuePosition()
+        if (activeQueue.isNotEmpty() && currentIdx in activeQueue.indices) {
+            val nextIdx = (currentIdx + 1) % activeQueue.size
+            val candidate = activeQueue[nextIdx]
+            if (candidate.streamUrl.isBlank()) {
+                playTracks(activeQueue, nextIdx)
+                return
+            }
+        }
+        dispatch(Event.Next)
+    }
+
+    fun previous() {
+        val currentIdx = currentQueuePosition()
+        if (activeQueue.isNotEmpty() && currentIdx in activeQueue.indices) {
+            val prevIdx = if (currentIdx - 1 < 0) activeQueue.lastIndex else currentIdx - 1
+            val candidate = activeQueue[prevIdx]
+            if (candidate.streamUrl.isBlank()) {
+                playTracks(activeQueue, prevIdx)
+                return
+            }
+        }
+        dispatch(Event.Previous)
+    }
+
+    private fun currentQueuePosition(): Int {
+        val playingId = playerSnapshot.value.currentTrackId
+        if (playingId != null) {
+            val idx = activeQueue.indexOfFirst { it.id == playingId }
+            if (idx >= 0) return idx
+        }
+        return activeQueueIndex
+    }
     fun toggleShuffle() = dispatch(Event.ToggleShuffle)
     fun cycleRepeat() = dispatch(Event.CycleRepeat)
     fun seekTo(ms: Long) = dispatch(Event.SeekTo(ms))
@@ -163,6 +442,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun addToPlaylist(playlistId: Long, trackId: String) {
         viewModelScope.launch {
+            Catalog.track(trackId)?.let { track ->
+                if (track.source != "catalog") {
+                    db.importedTracks().upsertAll(listOf(track.toImportedEntity()))
+                }
+            }
             db.library().addToPlaylist(UserPlaylistTrackEntity(playlistId, trackId))
         }
     }

@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -23,7 +24,8 @@ data class PlayerSnapshot(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val shuffle: Boolean = false,
-    val repeat: RepeatMode = RepeatMode.OFF
+    val repeat: RepeatMode = RepeatMode.OFF,
+    val lastError: String? = null
 )
 
 /**
@@ -37,6 +39,8 @@ class PlayerController(
 ) {
     private var future: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
+    private var pendingQueue: Pair<List<Track>, Int>? = null
+    private var lastError: String? = null
 
     private val _snapshot = MutableStateFlow(PlayerSnapshot())
     val snapshot: StateFlow<PlayerSnapshot> = _snapshot
@@ -47,15 +51,28 @@ class PlayerController(
         val f = MediaController.Builder(context, token).buildAsync()
         future = f
         f.addListener({
-            controller = f.get()
-            controller?.addListener(object : Player.Listener {
-                override fun onEvents(player: Player, events: Player.Events) = publish()
-            })
-            publish()
+            runCatching { f.get() }.onSuccess { mc ->
+                controller = mc
+                mc.addListener(object : Player.Listener {
+                    override fun onEvents(player: Player, events: Player.Events) = publish()
+                    override fun onPlayerError(error: PlaybackException) {
+                        lastError = error.localizedMessage ?: error.errorCodeName
+                        publish()
+                    }
+                })
+                pendingQueue?.let { (tracks, index) ->
+                    pendingQueue = null
+                    playQueue(tracks, index)
+                } ?: publish()
+            }.onFailure { err ->
+                lastError = "Playback service failed: ${err.localizedMessage ?: "unknown error"}"
+                publish()
+            }
         }, ContextCompat.getMainExecutor(context))
     }
 
     fun release() {
+        pendingQueue = null
         future?.let { MediaController.releaseFuture(it) }
         future = null
         controller = null
@@ -64,22 +81,43 @@ class PlayerController(
     private fun mediaItem(track: Track): MediaItem {
         val offline = offlineFileFor(track.id)?.takeIf { it.exists() && it.length() > 0 }
         val uri = if (offline != null) Uri.fromFile(offline) else Uri.parse(track.streamUrl)
+        val metadata = MediaMetadata.Builder()
+            .setTitle(track.title)
+            .setArtist(track.artist)
+            .setAlbumTitle(track.album)
+            .apply {
+                track.artworkUrl?.takeIf { it.startsWith("https://") }?.let {
+                    setArtworkUri(Uri.parse(it))
+                }
+            }
+            .build()
         return MediaItem.Builder()
             .setMediaId(track.id)
             .setUri(uri)
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(track.title)
-                    .setArtist(track.artist)
-                    .setAlbumTitle(track.album)
-                    .build()
-            )
+            .setMediaMetadata(metadata)
             .build()
     }
 
     fun playQueue(tracks: List<Track>, startIndex: Int) {
-        val c = controller ?: return
-        c.setMediaItems(tracks.map { mediaItem(it) }, startIndex, 0L)
+        val c = controller
+        if (c == null) {
+            pendingQueue = tracks to startIndex
+            connect()
+            return
+        }
+        val playable = tracks.filter {
+            it.streamUrl.startsWith("https://") ||
+                offlineFileFor(it.id)?.let { f -> f.exists() && f.length() > 0 } == true
+        }
+        if (playable.isEmpty()) {
+            lastError = "No playable audio stream available for this track."
+            publish()
+            return
+        }
+        val targetId = tracks.getOrNull(startIndex)?.id
+        val safeIndex = playable.indexOfFirst { it.id == targetId }.coerceAtLeast(0)
+        lastError = null
+        c.setMediaItems(playable.map { mediaItem(it) }, safeIndex, 0L)
         c.prepare()
         c.play()
         publish()
@@ -87,12 +125,13 @@ class PlayerController(
 
     fun togglePlayPause() {
         val c = controller ?: return
+        lastError = null
         if (c.isPlaying) c.pause() else c.play()
         publish()
     }
 
-    fun next() { controller?.seekToNextMediaItem(); publish() }
-    fun previous() { controller?.seekToPreviousMediaItem(); publish() }
+    fun next() { lastError = null; controller?.seekToNextMediaItem(); publish() }
+    fun previous() { lastError = null; controller?.seekToPreviousMediaItem(); publish() }
     fun seekTo(positionMs: Long) { controller?.seekTo(positionMs); publish() }
 
     fun setShuffle(enabled: Boolean) {
@@ -123,7 +162,8 @@ class PlayerController(
                 Player.REPEAT_MODE_ALL -> RepeatMode.ALL
                 Player.REPEAT_MODE_ONE -> RepeatMode.ONE
                 else -> RepeatMode.OFF
-            }
+            },
+            lastError = lastError
         )
     }
 }
