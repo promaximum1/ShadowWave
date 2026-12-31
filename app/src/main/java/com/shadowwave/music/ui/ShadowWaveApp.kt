@@ -13,6 +13,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -103,7 +104,8 @@ fun ShadowWaveApp(vm: AppViewModel) {
                     openPlaylist = { id -> navController.navigate("playlist/$id") },
                     openUserPlaylist = { id -> navController.navigate("userplaylist/$id") },
                     openLiked = { navController.navigate("liked") },
-                    openImported = { navController.navigate("imported") }
+                    openImported = { navController.navigate("imported") },
+                    openYouTubePlaylist = { ytPl -> navController.navigate("ytplaylist/${ytPl.id}") }
                 )
             }
             composable("settings") { SettingsScreen(vm) }
@@ -146,11 +148,37 @@ fun ShadowWaveApp(vm: AppViewModel) {
                     vm = vm,
                     contextId = "imported",
                     title = "Imported Songs",
-                    description = "Songs imported from online music APIs with artwork.",
+                    description = "Songs extracted from YouTube Music and online APIs.",
                     artSeed = 409,
                     tracks = imported,
                     onBack = { navController.popBackStack() },
                     onRemoveTrack = { track -> vm.removeImportedTrack(track.id) }
+                )
+            }
+            composable(
+                "ytplaylist/{id}",
+                arguments = listOf(navArgument("id") { type = NavType.StringType })
+            ) { entry ->
+                val id = entry.arguments?.getString("id").orEmpty()
+                val ytPlaylists by vm.youtubePlaylists.collectAsState()
+                val tracks by vm.ytPlaylistTracks.collectAsState()
+                val loading by vm.ytPlaylistLoading.collectAsState()
+                val playlist = ytPlaylists.firstOrNull { it.id == id }
+                LaunchedEffect(id) {
+                    if (id.isNotBlank()) vm.loadYouTubePlaylistTracks(id)
+                }
+                PlaylistDetailScreen(
+                    vm = vm,
+                    contextId = "yt-$id",
+                    title = playlist?.title ?: "YouTube Playlist",
+                    description = when {
+                        loading -> "Extracting songs from YouTube Music..."
+                        !playlist?.description.isNullOrBlank() -> playlist?.description.orEmpty()
+                        else -> "Extracted from your YouTube Music playlist"
+                    },
+                    artSeed = id.hashCode() and 0x7FFFFFFF,
+                    tracks = tracks,
+                    onBack = { navController.popBackStack() }
                 )
             }
             composable(

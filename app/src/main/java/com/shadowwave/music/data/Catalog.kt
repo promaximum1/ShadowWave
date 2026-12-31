@@ -1,9 +1,8 @@
 package com.shadowwave.music.data
 
 /**
- * Original fictional catalog. Audio URLs point at SoundHelix sample MP3s as
- * placeholder audio only — replace [Track.streamUrl] values (or this whole
- * object) with your own catalog/backend. See README.
+ * Shared track and playlist models used across YouTube Music, online providers,
+ * downloads, and playback. No hardcoded demo songs or playlists are bundled.
  */
 data class Track(
     val id: String,
@@ -12,13 +11,13 @@ data class Track(
     val album: String,
     val durationLabel: String,
     val streamUrl: String,
-    /** Seed for generated gradient artwork fallback when artworkUrl is null/unavailable. */
+    /** Seed for fallback cover artwork when artworkUrl is null/unavailable. */
     val artSeed: Int,
     /** Remote HTTPS thumbnail/cover art URL when provided by a music API. */
     val artworkUrl: String? = null,
-    /** Origin identifier, e.g. "catalog", "itunes", "bhariya", or "musicapi". */
-    val source: String = "catalog",
-    /** Provider-specific ID used for lazy stream resolution (e.g. Music API /fetch?id=...). */
+    /** Origin identifier, e.g. "youtube", "itunes", "bhariya", or "musicapi". */
+    val source: String = "youtube",
+    /** Provider-specific ID used for lazy stream resolution or playlist actions (e.g. YouTube videoId). */
     val remoteId: String? = null
 )
 
@@ -31,7 +30,7 @@ data class PlaylistDef(
 )
 
 object Catalog {
-    /** Demo catalog removed: all songs are loaded live from Spotify / online APIs and persisted in Room. */
+    /** Empty by design: songs are extracted live from YouTube Music / online APIs and persisted in Room. */
     val tracks: List<Track> = emptyList()
 
     val playlists: List<PlaylistDef> = emptyList()

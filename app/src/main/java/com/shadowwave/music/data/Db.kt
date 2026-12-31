@@ -166,6 +166,9 @@ interface ImportedTrackDao {
     @Query("DELETE FROM imported_tracks WHERE id = :id")
     suspend fun deleteById(id: String)
 
+    @Query("DELETE FROM imported_tracks WHERE source IN (:sources)")
+    suspend fun deleteBySources(sources: List<String>)
+
     @Query("DELETE FROM imported_tracks")
     suspend fun clearAll()
 }

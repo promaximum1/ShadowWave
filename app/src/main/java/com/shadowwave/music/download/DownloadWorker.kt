@@ -49,18 +49,24 @@ class DownloadWorker(
         }
 
         dao.updateProgress(trackId, DownloadState.DOWNLOADING.name, 0f)
+        var conn: HttpURLConnection? = null
         try {
             val existing = if (partial.exists()) partial.length() else 0L
-            val conn = (URL(resolvedUrl).openConnection() as HttpURLConnection).apply {
+            conn = (URL(resolvedUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 if (existing > 0) setRequestProperty("Range", "bytes=$existing-")
             }
             conn.connect()
-            val resumed = existing > 0 && conn.responseCode == HttpURLConnection.HTTP_PARTIAL
-            if (conn.responseCode !in 200..299) {
+            val code = conn.responseCode
+            val resumed = existing > 0 && code == HttpURLConnection.HTTP_PARTIAL
+            if (code !in 200..299) {
                 dao.updateProgress(trackId, DownloadState.FAILED.name, 0f)
-                return@withContext Result.retry()
+                return@withContext if (code in 400..499 && code != 408 && code != 429) {
+                    Result.failure()
+                } else {
+                    Result.retry()
+                }
             }
             val total = conn.contentLengthLong.let { if (it > 0) it + (if (resumed) existing else 0) else -1L }
             var downloaded = if (resumed) existing else 0L
@@ -97,6 +103,8 @@ class DownloadWorker(
         } catch (e: Exception) {
             dao.updateProgress(trackId, DownloadState.FAILED.name, 0f)
             Result.retry()
+        } finally {
+            conn?.disconnect()
         }
     }
 

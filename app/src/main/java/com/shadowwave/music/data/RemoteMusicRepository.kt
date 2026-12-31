@@ -1,22 +1,28 @@
 package com.shadowwave.music.data
 
-import android.util.Base64
-import com.shadowwave.music.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
-import kotlin.math.abs
+import java.net.UnknownHostException
 
 enum class MusicProvider(val id: String, val label: String, val subtitle: String) {
-    SPOTIFY(
-        id = "spotify",
-        label = "Spotify",
-        subtitle = "Spotify Web API catalog & HD cover art (uses matching preview if Spotify omits audio)"
+    YOUTUBE(
+        id = "youtube",
+        label = "YouTube Music",
+        subtitle = "YouTube Data API v3 search, playlists & add-by-videoId (Google OAuth)"
+    ),
+    MASSIVEMUSIC(
+        id = "massivemusic",
+        label = "MassiveMusic",
+        subtitle = "MassiveMusic (7digital) catalog, artwork & OAuth 1.0a streaming"
     ),
     ITUNES(
         id = "itunes",
@@ -50,17 +56,15 @@ sealed interface RemoteSearchResult {
 
 /**
  * Fetches real songs, thumbnails, and playable HTTPS stream URLs from:
- *  - Spotify Web API (Client Credentials via BuildConfig secrets)
- *  - iTunes Search API (one of deepjyoti30/ytmdl's keyless metadata providers)
+ *  - YouTube Data API v3 (primary, via YouTubeMusicRepository + Google OAuth)
+ *  - iTunes Search API (keyless metadata & preview provider)
  *  - BhariyaConnect/BhariyaMusic (/music/api/prepare, /fetch, /audio)
  *  - mohd-baquir-qureshi/music-api (/search, /fetch)
  *
- * No API keys are hardcoded; all URLs are validated to HTTPS only.
+ * No Spotify credentials, hardcoded API keys, or demo data are used.
  */
 object RemoteMusicRepository {
 
-    private const val SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
-    private const val SPOTIFY_API_BASE_URL = "https://api.spotify.com/v1"
     private const val ITUNES_BASE_URL = "https://itunes.apple.com"
     private const val BHARIYA_BASE_URL = "https://bhindi1.ddns.net"
     private const val MUSIC_API_BASE_URL = "https://musicapi.x007.workers.dev"
@@ -68,18 +72,6 @@ object RemoteMusicRepository {
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 15_000
     private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-
-    @Volatile private var cachedSpotifyToken: String? = null
-    @Volatile private var spotifyTokenExpiryMs: Long = 0L
-
-    fun hasSpotifyCredentials(): Boolean {
-        val id = BuildConfig.SPOTIFY_CLIENT_ID.trim()
-        val secret = BuildConfig.SPOTIFY_CLIENT_SECRET.trim()
-        return id.isNotEmpty() &&
-            secret.isNotEmpty() &&
-            id != "your_spotify_client_id" &&
-            secret != "your_spotify_client_secret"
-    }
 
     suspend fun search(
         provider: MusicProvider,
@@ -90,12 +82,19 @@ object RemoteMusicRepository {
         if (trimmed.isEmpty()) {
             return@withContext RemoteSearchResult.Error("Enter a song, artist, or album to search.")
         }
+        if (provider == MusicProvider.YOUTUBE) {
+            return@withContext YouTubeMusicRepository.searchTracks(trimmed)
+        }
+        if (provider == MusicProvider.MASSIVEMUSIC) {
+            return@withContext MassiveMusicRepository.searchTracks(trimmed)
+        }
         try {
             val tracks = when (provider) {
-                MusicProvider.SPOTIFY -> searchSpotify(trimmed)
                 MusicProvider.ITUNES -> searchItunes(trimmed)
                 MusicProvider.BHARIYA -> searchBhariya(trimmed)
                 MusicProvider.MUSIC_API -> searchMusicApi(trimmed, engine)
+                MusicProvider.YOUTUBE,
+                MusicProvider.MASSIVEMUSIC -> emptyList()
             }
             if (tracks.isEmpty()) {
                 RemoteSearchResult.Error("No tracks found on ${provider.label} for \"$trimmed\".")
@@ -109,32 +108,23 @@ object RemoteMusicRepository {
     }
 
     /**
-     * Imports a curated batch of real tracks from Spotify (respecting the
-     * Development Mode limit=10 cap per /v1/search request) or iTunes fallback.
+     * Extracts real tracks from YouTube Music (default) or iTunes fallback.
      */
     suspend fun fetchStarterCatalog(
-        provider: MusicProvider = if (hasSpotifyCredentials()) MusicProvider.SPOTIFY else MusicProvider.ITUNES
+        provider: MusicProvider = MusicProvider.YOUTUBE
     ): RemoteSearchResult = withContext(Dispatchers.IO) {
-        val queries = listOf("top hits", "bollywood hits", "lofi chill", "classic jazz")
+        if (provider == MusicProvider.YOUTUBE) {
+            return@withContext YouTubeMusicRepository.fetchStarterCatalog()
+        }
+        val queries = listOf("top hits", "lofi chill", "bollywood hits", "classic jazz")
         val collected = LinkedHashMap<String, Track>()
         var lastError: Exception? = null
 
         for (q in queries) {
             try {
-                val batch = when (provider) {
-                    MusicProvider.SPOTIFY -> searchSpotify(q)
-                    MusicProvider.ITUNES -> searchItunes(q).take(10)
-                    else -> searchItunes(q).take(10)
-                }
-                batch.forEach { collected.putIfAbsent(it.id, it) }
+                searchItunes(q).take(10).forEach { collected.putIfAbsent(it.id, it) }
             } catch (e: Exception) {
                 lastError = e
-                // Fail fast on auth errors rather than repeating 4 failed requests.
-                if (e.message?.contains("auth failed", ignoreCase = true) == true ||
-                    e.message?.contains("Missing SPOTIFY", ignoreCase = true) == true
-                ) {
-                    break
-                }
             }
         }
 
@@ -150,14 +140,18 @@ object RemoteMusicRepository {
 
     /**
      * Resolves a fresh playable HTTPS stream URL for tracks whose API requires
-     * a secondary /fetch call (Music API) or omitted preview_url (Spotify).
+     * a secondary /fetch call (Music API) or has no direct audio stream (YouTube Music).
      */
     suspend fun resolveStreamUrl(track: Track): String? = withContext(Dispatchers.IO) {
-        if (track.streamUrl.startsWith("https://")) return@withContext track.streamUrl
+        sanitizeHttpsUrl(track.streamUrl)?.let { return@withContext it }
         try {
             when (track.source) {
-                MusicProvider.SPOTIFY.id -> {
+                MusicProvider.MASSIVEMUSIC.id -> {
+                    MassiveMusicRepository.resolveStreamUrl(track)
+                }
+                MusicProvider.YOUTUBE.id -> {
                     val matchQuery = "${track.title} ${track.artist.substringBefore(",")}".trim()
+                    if (matchQuery.isEmpty()) return@withContext null
                     searchItunes(matchQuery).firstOrNull()?.streamUrl
                 }
                 MusicProvider.MUSIC_API.id -> {
@@ -165,8 +159,7 @@ object RemoteMusicRepository {
                     val encodedId = encodeQuery(remoteId)
                     val json = JSONObject(getText("$MUSIC_API_BASE_URL/fetch?id=$encodedId"))
                     if (json.optInt("status", 200) !in 200..299) return@withContext null
-                    val rawUrl = json.optString("response").trim()
-                    sanitizeHttpsUrl(rawUrl)
+                    sanitizeHttpsUrl(json.optString("response").trim())
                 }
                 MusicProvider.BHARIYA.id -> {
                     val remoteId = track.remoteId?.takeIf { it.isNotBlank() } ?: return@withContext null
@@ -189,15 +182,8 @@ object RemoteMusicRepository {
         data class Missing(val message: String) : LyricsResult
     }
 
-    fun spotifyTrackUrl(track: Track): String? {
-        if (track.source != MusicProvider.SPOTIFY.id) return null
-        val id = track.remoteId?.trim()?.takeIf { it.isNotEmpty() && it.all { c -> c.isLetterOrDigit() } }
-            ?: return null
-        return "https://open.spotify.com/track/$id"
-    }
-
     /**
-     * Fetches real lyrics via LRCLIB (keyless public lyrics API, no sp_dc cookie required).
+     * Fetches real lyrics via LRCLIB (keyless public lyrics API).
      */
     suspend fun fetchLyrics(track: Track): LyricsResult = withContext(Dispatchers.IO) {
         val primaryArtist = track.artist.substringBefore(",").trim()
@@ -224,127 +210,6 @@ object RemoteMusicRepository {
             .map { line -> line.replace(Regex("^\\[\\d{2}:\\d{2}(?:\\.\\d{2,3})?]\\s*"), "") }
             .filter { it.isNotBlank() }
             .joinToString("\n")
-
-    // -- Spotify Web API (Client Credentials flow) ---------------------------
-
-    private fun fetchSpotifyToken(forceRefresh: Boolean = false): String {
-        val now = System.currentTimeMillis()
-        val cached = cachedSpotifyToken
-        if (!forceRefresh && !cached.isNullOrBlank() && now < spotifyTokenExpiryMs) {
-            return cached
-        }
-        if (!hasSpotifyCredentials()) {
-            throw IllegalStateException(
-                "Missing SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET. Add them in the AI Studio Secrets panel."
-            )
-        }
-        val rawCreds = "${BuildConfig.SPOTIFY_CLIENT_ID.trim()}:${BuildConfig.SPOTIFY_CLIENT_SECRET.trim()}"
-        val basicAuth = Base64.encodeToString(rawCreds.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-
-        val conn = (URL(SPOTIFY_TOKEN_URL).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            setRequestProperty("Authorization", "Basic $basicAuth")
-            setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "ShadowWave/1.0 (Android)")
-        }
-        return try {
-            conn.outputStream.use { out ->
-                out.write("grant_type=client_credentials".toByteArray(Charsets.UTF_8))
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                val detail = extractErrorMessage(readErrorBody(conn)) ?: "HTTP $code"
-                throw IllegalStateException("Spotify auth failed: $detail")
-            }
-            val json = JSONObject(readBody(conn))
-            val token = json.optString("access_token").trim()
-            if (token.isEmpty()) throw IllegalStateException("Spotify returned an empty access token")
-            val expiresInSec = json.optLong("expires_in", 3600L).coerceAtLeast(120L)
-            cachedSpotifyToken = token
-            spotifyTokenExpiryMs = now + (expiresInSec - 60L) * 1000L
-            token
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun searchSpotify(query: String, retried: Boolean = false): List<Track> {
-        val token = fetchSpotifyToken(forceRefresh = retried)
-        // Spotify Development Mode enforces max limit=10 on /v1/search (higher values return HTTP 400).
-        val cleanQuery = query.trim().take(100)
-        val url = "$SPOTIFY_API_BASE_URL/search?q=${encodeQuery(cleanQuery)}&type=track&limit=10"
-        val body = try {
-            getText(url, bearerToken = token)
-        } catch (e: HttpStatusException) {
-            if (e.code == 401 && !retried) {
-                cachedSpotifyToken = null
-                return searchSpotify(query, retried = true)
-            }
-            throw e
-        }
-        val items = JSONObject(body)
-            .optJSONObject("tracks")
-            ?.optJSONArray("items")
-            ?: return emptyList()
-
-        val list = mutableListOf<Track>()
-        for (i in 0 until items.length()) {
-            val item = items.optJSONObject(i) ?: continue
-            val spotifyId = item.optString("id").trim()
-            val title = item.optString("name").trim()
-            if (spotifyId.isEmpty() || title.isEmpty()) continue
-
-            val artistsArr = item.optJSONArray("artists")
-            val artist = buildString {
-                if (artistsArr != null) {
-                    for (j in 0 until artistsArr.length()) {
-                        val name = artistsArr.optJSONObject(j)?.optString("name")?.trim().orEmpty()
-                        if (name.isNotEmpty()) {
-                            if (isNotEmpty()) append(", ")
-                            append(name)
-                        }
-                    }
-                }
-            }.ifBlank { "Unknown artist" }
-
-            val albumObj = item.optJSONObject("album")
-            val album = albumObj?.optString("name")?.trim().orEmpty().ifBlank { "Single" }
-            val imagesArr = albumObj?.optJSONArray("images")
-            val artwork = if (imagesArr != null && imagesArr.length() > 0) {
-                sanitizeHttpsUrl(imagesArr.optJSONObject(0)?.optString("url"))
-            } else {
-                null
-            }
-            val durationMs = item.optLong("duration_ms", 0L)
-            // Note: Spotify often returns null preview_url for newer developer apps.
-            // Blank streamUrl is lazily matched via iTunes when the user hits Play.
-            val previewUrl = if (item.isNull("preview_url")) {
-                ""
-            } else {
-                sanitizeHttpsUrl(item.optString("preview_url")) ?: ""
-            }
-
-            list.add(
-                Track(
-                    id = "spotify-$spotifyId",
-                    title = title,
-                    artist = artist,
-                    album = album,
-                    durationLabel = formatDurationMs(durationMs),
-                    streamUrl = previewUrl,
-                    artSeed = abs("$spotifyId$title".hashCode()),
-                    artworkUrl = artwork,
-                    source = MusicProvider.SPOTIFY.id,
-                    remoteId = spotifyId
-                )
-            )
-        }
-        return list
-    }
 
     // -- iTunes Search API (ytmdl metadata provider) -------------------------
 
@@ -376,7 +241,7 @@ object RemoteMusicRepository {
                     album = album,
                     durationLabel = formatDurationMs(durationMs),
                     streamUrl = previewUrl,
-                    artSeed = abs("$trackId$title".hashCode()),
+                    artSeed = "$trackId$title".hashCode() and 0x7FFFFFFF,
                     artworkUrl = artwork,
                     source = MusicProvider.ITUNES.id,
                     remoteId = trackId.toString()
@@ -432,7 +297,7 @@ object RemoteMusicRepository {
                 album = album,
                 durationLabel = duration,
                 streamUrl = audioUrl,
-                artSeed = abs(songId.hashCode()),
+                artSeed = songId.hashCode() and 0x7FFFFFFF,
                 artworkUrl = thumbnail,
                 source = MusicProvider.BHARIYA.id,
                 remoteId = songId
@@ -455,7 +320,7 @@ object RemoteMusicRepository {
             val thumb = sanitizeHttpsUrl(
                 item.optString("img").ifBlank { item.optString("image") }
             )
-            val safeKey = abs(remoteId.hashCode())
+            val safeKey = remoteId.hashCode() and 0x7FFFFFFF
             list.add(
                 Track(
                     id = "musicapi-${engine.queryValue}-$safeKey",
@@ -482,7 +347,7 @@ object RemoteMusicRepository {
             if (!serverMessage.isNullOrBlank()) "HTTP $code: $serverMessage" else "HTTP $code"
         )
 
-    private fun getText(urlString: String, bearerToken: String? = null): String {
+    private fun getText(urlString: String): String {
         val safeUrl = sanitizeHttpsUrl(urlString)
             ?: throw IllegalArgumentException("Blocked non-HTTPS URL: $urlString")
         val conn = (URL(safeUrl).openConnection() as HttpURLConnection).apply {
@@ -491,32 +356,24 @@ object RemoteMusicRepository {
             readTimeout = READ_TIMEOUT_MS
             setRequestProperty("Accept", "application/json")
             setRequestProperty("User-Agent", "ShadowWave/1.0 (Android)")
-            if (!bearerToken.isNullOrBlank()) {
-                setRequestProperty("Authorization", "Bearer $bearerToken")
-            }
         }
         return try {
             val code = conn.responseCode
             if (code !in 200..299) {
-                throw HttpStatusException(code, extractErrorMessage(readErrorBody(conn)))
+                val errBody = try {
+                    conn.errorStream?.let { readStreamText(it) }.orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+                throw HttpStatusException(code, extractErrorMessage(errBody))
             }
-            readBody(conn)
+            readStreamText(conn.inputStream)
         } finally {
             conn.disconnect()
         }
     }
 
-    private fun readBody(conn: HttpURLConnection): String =
-        readStreamText(conn.inputStream)
-
-    private fun readErrorBody(conn: HttpURLConnection): String =
-        try {
-            conn.errorStream?.let { readStreamText(it) }.orEmpty()
-        } catch (_: Exception) {
-            ""
-        }
-
-    private fun readStreamText(stream: java.io.InputStream): String =
+    private fun readStreamText(stream: InputStream): String =
         stream.use { input ->
             val out = ByteArrayOutputStream()
             val buf = ByteArray(16 * 1024)
@@ -576,13 +433,38 @@ object RemoteMusicRepository {
 
     private fun friendlyError(provider: MusicProvider, error: Exception): String {
         val detail = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+        when (error) {
+            is UnknownHostException ->
+                return "No internet connection or ${provider.label} could not be reached. Check your connection and retry."
+            is SocketTimeoutException ->
+                return "${provider.label} timed out. Please try again in a moment."
+            is ConnectException ->
+                return "Could not connect to ${provider.label}. The server may be temporarily unavailable."
+            is HttpStatusException -> {
+                val serverDetail = error.serverMessage?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
+                return when (provider) {
+                    MusicProvider.YOUTUBE ->
+                        "YouTube Data API error (HTTP ${error.code}$serverDetail). Check your Google OAuth connection."
+                    MusicProvider.MASSIVEMUSIC ->
+                        "MassiveMusic error (HTTP ${error.code}$serverDetail). Verify your MassiveMusic Secrets."
+                    MusicProvider.BHARIYA ->
+                        "BhariyaMusic server returned an error (HTTP ${error.code}$serverDetail). Try YouTube Music or iTunes (ytmdl)."
+                    MusicProvider.MUSIC_API ->
+                        "Music API (deprecated worker) returned an error (HTTP ${error.code}$serverDetail). Try YouTube Music or iTunes (ytmdl)."
+                    MusicProvider.ITUNES ->
+                        "iTunes search failed (HTTP ${error.code}$serverDetail). Please try again shortly."
+                }
+            }
+        }
         return when (provider) {
-            MusicProvider.SPOTIFY ->
-                "Spotify search failed ($detail). Verify SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in the Secrets panel."
+            MusicProvider.YOUTUBE ->
+                "YouTube search failed ($detail). Reconnect your YouTube account and try again."
+            MusicProvider.MASSIVEMUSIC ->
+                "MassiveMusic request failed ($detail). Verify MASSIVEMUSIC_CONSUMER_KEY and MASSIVEMUSIC_CONSUMER_SECRET in the Secrets panel."
             MusicProvider.BHARIYA ->
-                "Could not reach BhariyaMusic demo server ($detail). Try Spotify or iTunes (ytmdl)."
+                "Could not reach BhariyaMusic server ($detail). Try YouTube Music or iTunes (ytmdl)."
             MusicProvider.MUSIC_API ->
-                "Could not reach Music API (deprecated worker) ($detail). Try Spotify or iTunes (ytmdl)."
+                "Could not reach Music API (deprecated worker) ($detail). Try YouTube Music or iTunes (ytmdl)."
             MusicProvider.ITUNES ->
                 "Search failed on iTunes ($detail). Check your internet connection and try again."
         }

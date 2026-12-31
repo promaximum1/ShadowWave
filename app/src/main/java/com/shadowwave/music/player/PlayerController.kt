@@ -56,7 +56,7 @@ class PlayerController(
                 mc.addListener(object : Player.Listener {
                     override fun onEvents(player: Player, events: Player.Events) = publish()
                     override fun onPlayerError(error: PlaybackException) {
-                        lastError = error.localizedMessage ?: error.errorCodeName
+                        lastError = friendlyPlaybackError(error)
                         publish()
                     }
                 })
@@ -133,6 +133,25 @@ class PlayerController(
     fun next() { lastError = null; controller?.seekToNextMediaItem(); publish() }
     fun previous() { lastError = null; controller?.seekToPreviousMediaItem(); publish() }
     fun seekTo(positionMs: Long) { controller?.seekTo(positionMs); publish() }
+    fun clearError() { lastError = null; publish() }
+
+    private fun friendlyPlaybackError(error: PlaybackException): String = when (error.errorCode) {
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ->
+            "Playback failed: no network connection. Check your internet and try again."
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+            "Playback timed out while buffering. Please try again."
+        PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+            "Audio stream is unavailable or expired (HTTP error). Try refreshing or switching songs."
+        PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
+            "Audio file was not found. Re-download or stream it online."
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ->
+            "This audio stream format is not supported."
+        else -> {
+            val detail = error.localizedMessage?.takeIf { it.isNotBlank() } ?: error.errorCodeName
+            "Playback error: $detail"
+        }
+    }
 
     fun setShuffle(enabled: Boolean) {
         controller?.shuffleModeEnabled = enabled

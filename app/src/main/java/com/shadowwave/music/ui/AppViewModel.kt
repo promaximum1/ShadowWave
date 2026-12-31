@@ -15,6 +15,9 @@ import com.shadowwave.music.data.ShadowWaveDb
 import com.shadowwave.music.data.Track
 import com.shadowwave.music.data.UserPlaylistEntity
 import com.shadowwave.music.data.UserPlaylistTrackEntity
+import com.shadowwave.music.data.YouTubeMusicRepository
+import com.shadowwave.music.data.YouTubePlaylist
+import com.shadowwave.music.data.YouTubeResult
 import com.shadowwave.music.data.toImportedEntity
 import com.shadowwave.music.data.toTrack
 import com.shadowwave.music.domain.AppModel
@@ -71,10 +74,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, Catalog.tracks)
 
     // -- Remote discovery state ----------------------------------------------
-    private val _searchProvider = MutableStateFlow(
-        if (RemoteMusicRepository.hasSpotifyCredentials()) MusicProvider.SPOTIFY
-        else MusicProvider.ITUNES
-    )
+    private val _searchProvider = MutableStateFlow(MusicProvider.YOUTUBE)
     val searchProvider: StateFlow<MusicProvider> = _searchProvider
 
     private val _searchEngine = MutableStateFlow(MusicApiEngine.GAAMA)
@@ -110,6 +110,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _lyricsError = MutableStateFlow<String?>(null)
     val lyricsError: StateFlow<String?> = _lyricsError
 
+    // -- YouTube Music (Google OAuth + YouTube Data API v3) ------------------
+    private val _youtubeConnected = MutableStateFlow(YouTubeMusicRepository.isConnected())
+    val youtubeConnected: StateFlow<Boolean> = _youtubeConnected
+
+    private val _youtubePlaylists = MutableStateFlow<List<YouTubePlaylist>>(emptyList())
+    val youtubePlaylists: StateFlow<List<YouTubePlaylist>> = _youtubePlaylists
+
+    private val _youtubeBusy = MutableStateFlow(false)
+    val youtubeBusy: StateFlow<Boolean> = _youtubeBusy
+
+    private val _youtubeError = MutableStateFlow<String?>(null)
+    val youtubeError: StateFlow<String?> = _youtubeError
+
+    private val _ytPlaylistTracks = MutableStateFlow<List<Track>>(emptyList())
+    val ytPlaylistTracks: StateFlow<List<Track>> = _ytPlaylistTracks
+
+    private val _ytPlaylistLoading = MutableStateFlow(false)
+    val ytPlaylistLoading: StateFlow<Boolean> = _ytPlaylistLoading
+
     private var activeQueue: List<Track> = emptyList()
     private var activeQueueIndex: Int = -1
 
@@ -130,12 +149,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 delay(500)
             }
         }
-        // Mirror persisted imported tracks into Catalog lookup registry and auto-sync Spotify if empty.
+        // Purge any legacy Spotify or demo/catalog rows and mirror persisted tracks into Catalog.
         viewModelScope.launch {
+            db.importedTracks().deleteBySources(listOf("spotify", "catalog"))
             val existing = db.importedTracks().getAll()
-            if (existing.isEmpty()) {
-                syncStarterCatalog()
-            } else {
+            if (existing.isNotEmpty()) {
                 Catalog.registerTracks(existing.map { it.toTrack() })
             }
             importedTracks.collect { rows ->
@@ -193,26 +211,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // -- Remote discovery & import -------------------------------------------
 
-    fun syncStarterCatalog(
-        provider: MusicProvider = if (RemoteMusicRepository.hasSpotifyCredentials()) {
-            MusicProvider.SPOTIFY
-        } else {
-            MusicProvider.ITUNES
-        }
-    ) {
+    fun syncStarterCatalog(provider: MusicProvider = MusicProvider.YOUTUBE) {
         if (_catalogSyncing.value) return
         _catalogSyncing.value = true
         _catalogError.value = null
+        _statusNotice.value = null
         viewModelScope.launch {
             when (val result = RemoteMusicRepository.fetchStarterCatalog(provider)) {
                 is RemoteSearchResult.Success -> {
                     Catalog.registerTracks(result.tracks)
                     db.importedTracks().upsertAll(result.tracks.map { it.toImportedEntity() })
                     _catalogError.value = null
-                    _statusNotice.value = "Imported ${result.tracks.size} tracks from ${provider.label}."
+                    _statusNotice.value = "Extracted ${result.tracks.size} songs from ${provider.label}."
                 }
                 is RemoteSearchResult.Error -> {
                     _catalogError.value = result.message
+                    _statusNotice.value = null
                 }
             }
             _catalogSyncing.value = false
@@ -270,10 +284,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun importTrack(track: Track) {
         viewModelScope.launch {
+            var streamMissing = false
             val resolved = if (track.streamUrl.isBlank()) {
                 val url = RemoteMusicRepository.resolveStreamUrl(track)
                 if (url.isNullOrBlank()) {
-                    _statusNotice.value = "Could not resolve audio stream for ${track.title}."
+                    streamMissing = true
                     track
                 } else {
                     track.copy(streamUrl = url)
@@ -286,7 +301,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _remoteResults.value = _remoteResults.value.map {
                 if (it.id == resolved.id) resolved else it
             }
-            _statusNotice.value = "Imported \"${resolved.title}\""
+            _statusNotice.value = if (streamMissing) {
+                "Imported \"${resolved.title}\", but no audio preview could be resolved yet."
+            } else {
+                "Imported \"${resolved.title}\""
+            }
         }
     }
 
@@ -296,7 +315,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             Catalog.registerTracks(batch)
             db.importedTracks().upsertAll(batch.map { it.toImportedEntity() })
-            _statusNotice.value = "Imported ${batch.size} songs with artwork to your library."
+            val unresolved = batch.count { it.streamUrl.isBlank() }
+            _statusNotice.value = if (unresolved > 0) {
+                "Imported ${batch.size} songs ($unresolved will look up a preview when played)."
+            } else {
+                "Imported ${batch.size} songs with artwork to your library."
+            }
         }
     }
 
@@ -308,6 +332,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearStatusNotice() {
         _statusNotice.value = null
+    }
+
+    fun clearPlaybackError() {
+        player.clearError()
     }
 
     fun loadLyricsFor(track: Track) {
@@ -333,6 +361,181 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _lyricsLoading.value = false
         _lyricsText.value = null
         _lyricsError.value = null
+    }
+
+    // -- YouTube Music OAuth & playlist actions ------------------------------
+
+    fun onYouTubeAuthorized(accessToken: String) {
+        YouTubeMusicRepository.setAccessToken(accessToken)
+        _youtubeConnected.value = true
+        _youtubeError.value = null
+        _statusNotice.value = "Connected to YouTube Music. Extracting your songs & playlists..."
+        refreshYouTubePlaylists()
+        syncStarterCatalog(MusicProvider.YOUTUBE)
+        if (_searchProvider.value == MusicProvider.YOUTUBE && _remoteQuery.value.isNotBlank()) {
+            searchRemote(_remoteQuery.value, MusicProvider.YOUTUBE)
+        }
+    }
+
+    fun onYouTubeAuthError(message: String) {
+        _youtubeError.value = message
+    }
+
+    fun clearYouTubeError() {
+        _youtubeError.value = null
+    }
+
+    fun disconnectYouTube() {
+        YouTubeMusicRepository.clearToken()
+        _youtubeConnected.value = false
+        _youtubePlaylists.value = emptyList()
+        _ytPlaylistTracks.value = emptyList()
+        _youtubeError.value = null
+        _statusNotice.value = "Disconnected from YouTube Music."
+    }
+
+    fun refreshYouTubePlaylists() {
+        if (!YouTubeMusicRepository.isConnected()) {
+            _youtubeConnected.value = false
+            return
+        }
+        _youtubeBusy.value = true
+        _youtubeError.value = null
+        viewModelScope.launch {
+            when (val res = YouTubeMusicRepository.listMyPlaylists()) {
+                is YouTubeResult.Success -> {
+                    _youtubePlaylists.value = res.data
+                }
+                is YouTubeResult.Error -> {
+                    if (res.needsReauth) _youtubeConnected.value = false
+                    _youtubeError.value = res.message
+                }
+            }
+            _youtubeBusy.value = false
+        }
+    }
+
+    fun loadYouTubePlaylistTracks(playlistId: String) {
+        if (!YouTubeMusicRepository.isConnected()) {
+            _youtubeConnected.value = false
+            _youtubeError.value = "Connect your YouTube account first."
+            return
+        }
+        _ytPlaylistLoading.value = true
+        _ytPlaylistTracks.value = emptyList()
+        _youtubeError.value = null
+        viewModelScope.launch {
+            when (val res = YouTubeMusicRepository.fetchPlaylistItems(playlistId)) {
+                is YouTubeResult.Success -> {
+                    _ytPlaylistTracks.value = res.data
+                    if (res.data.isNotEmpty()) {
+                        Catalog.registerTracks(res.data)
+                        db.importedTracks().upsertAll(res.data.map { it.toImportedEntity() })
+                        _statusNotice.value = "Extracted ${res.data.size} songs from YouTube playlist."
+                    } else {
+                        _statusNotice.value = "This YouTube playlist is empty."
+                    }
+                }
+                is YouTubeResult.Error -> {
+                    if (res.needsReauth) _youtubeConnected.value = false
+                    _youtubeError.value = res.message
+                    _statusNotice.value = "Could not extract playlist: ${res.message}"
+                }
+            }
+            _ytPlaylistLoading.value = false
+        }
+    }
+
+    fun createYouTubePlaylist(title: String, description: String) {
+        if (!YouTubeMusicRepository.isConnected()) {
+            _youtubeError.value = "Connect your YouTube account first."
+            return
+        }
+        _youtubeBusy.value = true
+        _youtubeError.value = null
+        viewModelScope.launch {
+            when (val res = YouTubeMusicRepository.createPlaylist(title, description)) {
+                is YouTubeResult.Success -> {
+                    _youtubePlaylists.value = listOf(res.data) + _youtubePlaylists.value
+                    _statusNotice.value = "Created YouTube playlist \"${res.data.title}\"."
+                }
+                is YouTubeResult.Error -> {
+                    if (res.needsReauth) _youtubeConnected.value = false
+                    _youtubeError.value = res.message
+                }
+            }
+            _youtubeBusy.value = false
+        }
+    }
+
+    fun addTrackToYouTubePlaylist(playlistId: String, track: Track) {
+        val videoId = track.remoteId
+        if (track.source != MusicProvider.YOUTUBE.id || videoId.isNullOrBlank()) {
+            _statusNotice.value = "Only YouTube Music tracks have a videoId to add directly to YouTube playlists."
+            return
+        }
+        if (!YouTubeMusicRepository.isConnected()) {
+            _youtubeError.value = "Connect your YouTube account first."
+            return
+        }
+        _youtubeBusy.value = true
+        _youtubeError.value = null
+        viewModelScope.launch {
+            when (val res = YouTubeMusicRepository.addPlaylistItem(playlistId, videoId)) {
+                is YouTubeResult.Success -> {
+                    _youtubePlaylists.value = _youtubePlaylists.value.map { pl ->
+                        if (pl.id == playlistId) pl.copy(itemCount = pl.itemCount + 1) else pl
+                    }
+                    _statusNotice.value = "Added \"${track.title}\" to your YouTube playlist."
+                }
+                is YouTubeResult.Error -> {
+                    if (res.needsReauth) _youtubeConnected.value = false
+                    _youtubeError.value = res.message
+                    _statusNotice.value = "Could not add track to YouTube playlist: ${res.message}"
+                }
+            }
+            _youtubeBusy.value = false
+        }
+    }
+
+    /**
+     * Native equivalent of:
+     *   playlistId = yt.create_playlist(title, description)
+     *   search_results = yt.search(query)
+     *   yt.add_playlist_items(playlistId, [search_results[0]['videoId']])
+     */
+    fun runYouTubeQuickWorkflow(
+        playlistTitle: String,
+        playlistDescription: String,
+        searchQuery: String
+    ) {
+        if (!YouTubeMusicRepository.isConnected()) {
+            _youtubeError.value = "Connect your YouTube account first."
+            return
+        }
+        _youtubeBusy.value = true
+        _youtubeError.value = null
+        viewModelScope.launch {
+            when (
+                val res = YouTubeMusicRepository.createPlaylistAndAddFirstMatch(
+                    playlistTitle = playlistTitle,
+                    playlistDescription = playlistDescription,
+                    searchQuery = searchQuery
+                )
+            ) {
+                is YouTubeResult.Success -> {
+                    val created = res.data
+                    _youtubePlaylists.value = listOf(created.playlist) + _youtubePlaylists.value
+                    _statusNotice.value =
+                        "Created \"${created.playlist.title}\" and added \"${created.addedTrack.title}\"."
+                }
+                is YouTubeResult.Error -> {
+                    if (res.needsReauth) _youtubeConnected.value = false
+                    _youtubeError.value = res.message
+                }
+            }
+            _youtubeBusy.value = false
+        }
     }
 
     // -- Convenience actions used by screens ---------------------------------

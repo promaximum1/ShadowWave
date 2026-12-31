@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -82,10 +83,13 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.shadowwave.music.data.Catalog
+import com.shadowwave.music.data.MassiveMusicRepository
 import com.shadowwave.music.data.MusicApiEngine
 import com.shadowwave.music.data.MusicProvider
 import com.shadowwave.music.data.RemoteMusicRepository
 import com.shadowwave.music.data.Track
+import com.shadowwave.music.data.YouTubeMusicRepository
+import com.shadowwave.music.data.YouTubePlaylist
 import com.shadowwave.music.domain.DownloadBlocker
 import com.shadowwave.music.domain.RepeatMode
 import com.shadowwave.music.download.DownloadQuality
@@ -126,6 +130,43 @@ fun BlockerBanner(blocker: DownloadBlocker?) {
 }
 
 @Composable
+fun StatusNoticeBanner(message: String?, onDismiss: () -> Unit) {
+    if (message.isNullOrBlank()) return
+    val isWarning = message.contains("no playable", ignoreCase = true) ||
+        message.contains("could not", ignoreCase = true) ||
+        message.contains("no audio preview", ignoreCase = true) ||
+        message.contains("failed", ignoreCase = true)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(ShadowColors.SurfaceRaised)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (isWarning) {
+            Icon(
+                Icons.Filled.Warning,
+                contentDescription = "Warning",
+                tint = ShadowColors.Gold,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(
+            message,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (isWarning) ShadowColors.Gold else ShadowColors.Emerald,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onDismiss) {
+            Text("OK", color = ShadowColors.Gold)
+        }
+    }
+}
+
+@Composable
 private fun TrackList(
     vm: AppViewModel,
     tracks: List<Track>,
@@ -154,16 +195,18 @@ private fun TrackList(
 @Composable
 fun AddToPlaylistDialog(vm: AppViewModel, track: Track, onDismiss: () -> Unit) {
     val playlists by vm.userPlaylists.collectAsState()
+    val youtubeConnected by vm.youtubeConnected.collectAsState()
+    val youtubePlaylists by vm.youtubePlaylists.collectAsState()
     var newTitle by remember { mutableStateOf("") }
     val context = LocalContext.current
-    val spotifyUrl = remember(track.id) { RemoteMusicRepository.spotifyTrackUrl(track) }
+    val ytMusicUrl = remember(track.id) { YouTubeMusicRepository.youtubeMusicVideoUrl(track) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Track options") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(track.title, style = MaterialTheme.typography.titleMedium)
-                if (spotifyUrl != null) {
+                if (ytMusicUrl != null) {
                     Spacer(Modifier.height(8.dp))
                     Row(
                         Modifier
@@ -172,7 +215,7 @@ fun AddToPlaylistDialog(vm: AppViewModel, track: Track, onDismiss: () -> Unit) {
                             .background(ShadowColors.SurfaceRaised)
                             .clickable {
                                 runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(spotifyUrl)))
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ytMusicUrl)))
                                 }
                                 onDismiss()
                             }
@@ -182,14 +225,43 @@ fun AddToPlaylistDialog(vm: AppViewModel, track: Track, onDismiss: () -> Unit) {
                         Icon(
                             Icons.AutoMirrored.Filled.OpenInNew,
                             contentDescription = null,
-                            tint = ShadowColors.Emerald,
+                            tint = ShadowColors.Gold,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(10.dp))
-                        Text("Play full song in Spotify", color = ShadowColors.Emerald)
+                        Text("Open in YouTube Music", color = ShadowColors.Gold)
+                    }
+                }
+                if (ytMusicUrl != null && youtubeConnected && youtubePlaylists.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Add to YouTube playlist",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ShadowColors.Gold
+                    )
+                    youtubePlaylists.take(6).forEach { ytPlaylist ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    vm.addTrackToYouTubePlaylist(ytPlaylist.id, track)
+                                    onDismiss()
+                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Filled.Add, contentDescription = null, tint = ShadowColors.Emerald)
+                            Spacer(Modifier.width(10.dp))
+                            Text(ytPlaylist.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
                 Spacer(Modifier.height(12.dp))
+                Text(
+                    "ShadowWave playlists",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ShadowColors.Muted
+                )
                 if (playlists.isEmpty()) {
                     Text("No playlists yet. Create one below.", color = ShadowColors.Muted)
                 }
@@ -247,6 +319,8 @@ fun HomeScreen(
     val imported by vm.importedTracks.collectAsState()
     val catalogSyncing by vm.catalogSyncing.collectAsState()
     val catalogError by vm.catalogError.collectAsState()
+    val statusNotice by vm.statusNotice.collectAsState()
+    val youtubeConnected by vm.youtubeConnected.collectAsState()
     val snapshot by vm.playerSnapshot.collectAsState()
     val liked by vm.likedIds.collectAsState()
 
@@ -286,12 +360,13 @@ fun HomeScreen(
                 }
             }
             Text(
-                "Powered by your live Spotify & online library.",
+                "Powered by YouTube Music & your personal library.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = ShadowColors.Muted,
                 modifier = Modifier.padding(start = 16.dp, bottom = 8.dp)
             )
             BlockerBanner(model.downloads.blocker)
+            StatusNoticeBanner(statusNotice, onDismiss = { vm.clearStatusNotice() })
         }
         if (catalogSyncing && allTracks.isEmpty()) {
             item {
@@ -304,7 +379,7 @@ fun HomeScreen(
                     CircularProgressIndicator(color = ShadowColors.Gold)
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        "Importing songs and cover art...",
+                        "Extracting songs and cover art from YouTube Music...",
                         style = MaterialTheme.typography.bodyMedium,
                         color = ShadowColors.Muted
                     )
@@ -327,46 +402,62 @@ fun HomeScreen(
                         Spacer(Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
-                                onClick = { vm.syncStarterCatalog(MusicProvider.SPOTIFY) },
+                                onClick = { vm.syncStarterCatalog(MusicProvider.YOUTUBE) },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = ShadowColors.Gold,
                                     contentColor = Color(0xFF1A1503)
                                 )
-                            ) { Text("Retry Spotify") }
+                            ) { Text("Retry YouTube Music") }
                             TextButton(
                                 onClick = { vm.syncStarterCatalog(MusicProvider.ITUNES) }
-                            ) { Text("Use iTunes", color = ShadowColors.Emerald) }
+                            ) { Text("Browse iTunes", color = ShadowColors.Emerald) }
                         }
                     }
                 }
             }
         } else if (allTracks.isEmpty()) {
-            item {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 40.dp, horizontal = 24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        "No songs imported yet.",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Button(
-                        onClick = { vm.syncStarterCatalog() },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = ShadowColors.Gold,
-                            contentColor = Color(0xFF1A1503)
+            if (!youtubeConnected) {
+                item { YouTubeConnectBanner(vm) }
+                item {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        TextButton(onClick = openDiscover) {
+                            Text("Or search iTunes / other sources", color = ShadowColors.Emerald)
+                        }
+                    }
+                }
+            } else {
+                item {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 40.dp, horizontal = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            "No YouTube Music songs extracted yet.",
+                            style = MaterialTheme.typography.titleMedium
                         )
-                    ) { Text("Sync songs from Spotify") }
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = { vm.syncStarterCatalog(MusicProvider.YOUTUBE) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ShadowColors.Gold,
+                                contentColor = Color(0xFF1A1503)
+                            )
+                        ) { Text("Extract YouTube Music") }
+                    }
                 }
             }
         }
         if (imported.isNotEmpty()) {
             item {
-                val featuredLabel = if (imported.any { it.source == MusicProvider.SPOTIFY.id }) {
-                    "Featured from Spotify"
+                val featuredLabel = if (imported.any { it.source == MusicProvider.YOUTUBE.id }) {
+                    "Featured from YouTube Music"
                 } else {
                     "Imported songs"
                 }
@@ -473,6 +564,7 @@ fun SearchScreen(vm: AppViewModel) {
     val isSearching by vm.remoteSearching.collectAsState()
     val remoteError by vm.remoteError.collectAsState()
     val statusNotice by vm.statusNotice.collectAsState()
+    val youtubeConnected by vm.youtubeConnected.collectAsState()
     val imported by vm.importedTracks.collectAsState()
     val importedIds = remember(imported) { imported.map { it.id }.toSet() }
     val allTracks by vm.allTracks.collectAsState()
@@ -571,29 +663,35 @@ fun SearchScreen(vm: AppViewModel) {
 
         if (!statusNotice.isNullOrBlank()) {
             item {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(ShadowColors.SurfaceRaised)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        statusNotice.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ShadowColors.Emerald,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = { vm.clearStatusNotice() }) {
-                        Text("OK", color = ShadowColors.Gold)
-                    }
-                }
+                StatusNoticeBanner(statusNotice, onDismiss = { vm.clearStatusNotice() })
             }
         }
 
-        if (isSearching) {
+        if (provider == MusicProvider.YOUTUBE && !youtubeConnected) {
+            item { YouTubeConnectBanner(vm) }
+        } else if (provider == MusicProvider.MASSIVEMUSIC && !MassiveMusicRepository.hasCredentials()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = ShadowColors.SurfaceRaised),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text(
+                            "Configure MassiveMusic credentials",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Add MASSIVEMUSIC_CONSUMER_KEY, MASSIVEMUSIC_CONSUMER_SECRET, and optional MASSIVEMUSIC_COUNTRY (e.g. US) in the AI Studio Secrets panel, then rebuild the app.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ShadowColors.Muted
+                        )
+                    }
+                }
+            }
+        } else if (isSearching) {
             item {
                 Box(
                     Modifier
@@ -711,9 +809,11 @@ fun LibraryScreen(
     openPlaylist: (String) -> Unit,
     openUserPlaylist: (Long) -> Unit,
     openLiked: () -> Unit,
-    openImported: () -> Unit = {}
+    openImported: () -> Unit = {},
+    openYouTubePlaylist: (YouTubePlaylist) -> Unit = {}
 ) {
     val model by vm.model.collectAsState()
+    val statusNotice by vm.statusNotice.collectAsState()
     val liked by vm.likedIds.collectAsState()
     val imported by vm.importedTracks.collectAsState()
     val userPlaylists by vm.userPlaylists.collectAsState()
@@ -723,6 +823,8 @@ fun LibraryScreen(
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
         item { SectionTitle("Your Library") }
         item { BlockerBanner(model.downloads.blocker) }
+        item { StatusNoticeBanner(statusNotice, onDismiss = { vm.clearStatusNotice() }) }
+        item { YouTubeMusicLibrarySection(vm, onOpenPlaylist = openYouTubePlaylist) }
         item {
             Row(
                 Modifier
@@ -898,6 +1000,7 @@ fun PlaylistDetailScreen(
     onRemoveTrack: ((Track) -> Unit)? = null
 ) {
     val model by vm.model.collectAsState()
+    val statusNotice by vm.statusNotice.collectAsState()
     var moreTrack by remember { mutableStateOf<Track?>(null) }
     val isDownloadedContext = model.downloads.contexts.containsKey(contextId)
     val progress = model.downloads.contextProgress(contextId)
@@ -935,6 +1038,7 @@ fun PlaylistDetailScreen(
             )
         }
         BlockerBanner(model.downloads.blocker)
+        StatusNoticeBanner(statusNotice, onDismiss = { vm.clearStatusNotice() })
         Row(
             Modifier
                 .fillMaxWidth()
@@ -1014,10 +1118,11 @@ fun NowPlayingScreen(vm: AppViewModel, onBack: () -> Unit) {
     val lyricsLoading by vm.lyricsLoading.collectAsState()
     val lyricsText by vm.lyricsText.collectAsState()
     val lyricsError by vm.lyricsError.collectAsState()
+    val statusNotice by vm.statusNotice.collectAsState()
     var showLyrics by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val track = snapshot.currentTrackId?.let { Catalog.track(it) }
-    val spotifyUrl = remember(track?.id) { track?.let { RemoteMusicRepository.spotifyTrackUrl(it) } }
+    val ytMusicUrl = remember(track?.id) { track?.let { YouTubeMusicRepository.youtubeMusicVideoUrl(it) } }
 
     Column(
         Modifier
@@ -1052,7 +1157,15 @@ fun NowPlayingScreen(vm: AppViewModel, onBack: () -> Unit) {
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(track.artist, color = ShadowColors.Muted,
                     style = MaterialTheme.typography.bodyMedium)
-                if (track.source == MusicProvider.SPOTIFY.id || track.source == MusicProvider.ITUNES.id) {
+                if (track.source == MusicProvider.MASSIVEMUSIC.id) {
+                    Text(
+                        "MassiveMusic (7digital) stream",
+                        color = ShadowColors.Emerald,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                } else if (track.source == MusicProvider.ITUNES.id ||
+                    track.source == MusicProvider.YOUTUBE.id
+                ) {
                     Text(
                         "30s preview audio",
                         color = ShadowColors.Gold,
@@ -1071,13 +1184,37 @@ fun NowPlayingScreen(vm: AppViewModel, onBack: () -> Unit) {
                 )
             }
         }
+        if (!statusNotice.isNullOrBlank()) {
+            Spacer(Modifier.height(8.dp))
+            StatusNoticeBanner(statusNotice, onDismiss = { vm.clearStatusNotice() })
+        }
         if (!snapshot.lastError.isNullOrBlank()) {
             Spacer(Modifier.height(8.dp))
-            Text(
-                snapshot.lastError.orEmpty(),
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall
-            )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(ShadowColors.SurfaceRaised)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Filled.Warning,
+                    contentDescription = "Playback error",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    snapshot.lastError.orEmpty(),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { vm.clearPlaybackError() }) {
+                    Text("OK", color = ShadowColors.Gold)
+                }
+            }
         }
         Spacer(Modifier.height(12.dp))
         val duration = snapshot.durationMs.coerceAtLeast(1L)
@@ -1160,18 +1297,18 @@ fun NowPlayingScreen(vm: AppViewModel, onBack: () -> Unit) {
                 Spacer(Modifier.width(6.dp))
                 Text("Lyrics", maxLines = 1, softWrap = false)
             }
-            if (spotifyUrl != null) {
+            if (ytMusicUrl != null) {
                 Button(
                     onClick = {
                         runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(spotifyUrl)))
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ytMusicUrl)))
                         }
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = ShadowColors.Emerald,
                         contentColor = Color.White
                     ),
-                    modifier = Modifier.testTag("open_in_spotify_button")
+                    modifier = Modifier.testTag("open_in_ytmusic_button")
                 ) {
                     Icon(
                         Icons.AutoMirrored.Filled.OpenInNew,
@@ -1179,7 +1316,7 @@ fun NowPlayingScreen(vm: AppViewModel, onBack: () -> Unit) {
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("Open Spotify", maxLines = 1, softWrap = false)
+                    Text("Open YT Music", maxLines = 1, softWrap = false)
                 }
             }
         }
