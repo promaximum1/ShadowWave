@@ -77,7 +77,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, Catalog.tracks)
 
     // -- Remote discovery state ----------------------------------------------
-    private val _searchProvider = MutableStateFlow(MusicProvider.YOUTUBE)
+    private val _searchProvider = MutableStateFlow(MusicProvider.AUDIUS)
     val searchProvider: StateFlow<MusicProvider> = _searchProvider
 
     private val _remoteQuery = MutableStateFlow("lofi")
@@ -244,13 +244,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun ensureInitialRemoteLoaded() {
         if (_hasLoadedInitialRemote.value) return
         _hasLoadedInitialRemote.value = true
-        if (_searchProvider.value == MusicProvider.YOUTUBE &&
-            !YouTubeMusicRepository.isConnected()
-        ) {
-            // First launch without Google connected: show iTunes previews
-            // instead of an empty screen with a connect error.
-            _searchProvider.value = MusicProvider.ITUNES
-        }
+        // Default provider is Audius: full songs stream immediately with
+        // no account or key. YouTube/iTunes remain selectable in Discover.
         searchRemote(_remoteQuery.value)
     }
 
@@ -617,11 +612,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val downloadable = trackIds.filter { id ->
             val source = Catalog.track(id)?.source
             source != null && source != MusicProvider.YOUTUBE.id &&
-                source != MusicProvider.ITUNES.id
+                source != MusicProvider.ITUNES.id &&
+                source != MusicProvider.AUDIUS.id
         }
         if (downloadable.isEmpty()) {
             _statusNotice.value =
-                "Offline downloads need a licensed catalog. YouTube tracks and iTunes previews can't be downloaded."
+                "Offline downloads need a licensed catalog. YouTube/iTunes previews and Audius streams can't be downloaded."
             return
         }
         refreshBlocker()

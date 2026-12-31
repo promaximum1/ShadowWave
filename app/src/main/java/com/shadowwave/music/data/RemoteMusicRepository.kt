@@ -14,6 +14,11 @@ import java.net.URLEncoder
 import java.net.UnknownHostException
 
 enum class MusicProvider(val id: String, val label: String, val subtitle: String) {
+    AUDIUS(
+        id = "audius",
+        label = "Audius",
+        subtitle = "Full-song streaming from independent artists via the open Audius API"
+    ),
     YOUTUBE(
         id = "youtube",
         label = "YouTube Music",
@@ -37,6 +42,8 @@ sealed interface RemoteSearchResult {
  *    for search/playlists. It provides no audio stream, so in-app playback
  *    uses a verified iTunes preview match and full songs open in YouTube Music.
  *  - iTunes Search API (keyless metadata, artwork and 30s previews).
+ *  - Audius open API (full-song streaming of independent artists; only an
+ *    app_name identifier is sent, no secret or bearer token in the app).
  *
  * Unofficial full-song providers were removed: they streamed/downloaded
  * protected music without a licence and sent queries to unknown servers.
@@ -47,6 +54,8 @@ sealed interface RemoteSearchResult {
 object RemoteMusicRepository {
 
     private const val ITUNES_BASE_URL = "https://itunes.apple.com"
+    private const val AUDIUS_BASE_URL = "https://api.audius.co/v1"
+    private const val AUDIUS_APP_NAME = "ShadowWave"
 
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 15_000
@@ -64,7 +73,11 @@ object RemoteMusicRepository {
             return@withContext YouTubeMusicRepository.searchTracks(trimmed)
         }
         try {
-            val tracks = searchItunes(trimmed)
+            val tracks = if (provider == MusicProvider.AUDIUS) {
+                searchAudius(trimmed)
+            } else {
+                searchItunes(trimmed)
+            }
             if (tracks.isEmpty()) {
                 RemoteSearchResult.Error("No tracks found on ${provider.label} for \"$trimmed\".")
             } else {
@@ -84,6 +97,19 @@ object RemoteMusicRepository {
     ): RemoteSearchResult = withContext(Dispatchers.IO) {
         if (provider == MusicProvider.YOUTUBE) {
             return@withContext YouTubeMusicRepository.fetchStarterCatalog()
+        }
+        if (provider == MusicProvider.AUDIUS) {
+            return@withContext try {
+                val tracks = fetchAudiusTrending()
+                if (tracks.isEmpty()) {
+                    RemoteSearchResult.Error("No trending tracks returned by Audius.")
+                } else {
+                    Catalog.registerTracks(tracks)
+                    RemoteSearchResult.Success(tracks)
+                }
+            } catch (e: Exception) {
+                RemoteSearchResult.Error(friendlyError(provider, e))
+            }
         }
         val queries = listOf("top hits", "lofi chill", "bollywood hits", "classic jazz")
         val collected = LinkedHashMap<String, Track>()
@@ -258,6 +284,59 @@ object RemoteMusicRepository {
                     artworkUrl = artwork,
                     source = MusicProvider.ITUNES.id,
                     remoteId = trackId.toString()
+                )
+            )
+        }
+        return list
+    }
+
+
+    // -- Audius open API -------------------------------------------------------
+    // Full-song streaming for independent artists. Requests carry only the
+    // public app_name identifier; the account bearer token is a server-side
+    // secret and must never ship in the app, repo, or chat.
+
+    private fun searchAudius(query: String): List<Track> {
+        val url = "$AUDIUS_BASE_URL/tracks/search?query=${encodeQuery(query)}" +
+            "&app_name=$AUDIUS_APP_NAME"
+        return parseAudiusTracks(getText(url))
+    }
+
+    private fun fetchAudiusTrending(): List<Track> {
+        val url = "$AUDIUS_BASE_URL/tracks/trending?app_name=$AUDIUS_APP_NAME"
+        return parseAudiusTracks(getText(url))
+    }
+
+    private fun parseAudiusTracks(body: String): List<Track> {
+        val data = JSONObject(body).optJSONArray("data") ?: return emptyList()
+        val list = mutableListOf<Track>()
+        for (i in 0 until data.length()) {
+            val item = data.optJSONObject(i) ?: continue
+            if (!item.optBoolean("is_streamable", false)) continue
+            val remoteId = item.optString("id").trim()
+            val title = item.optString("title").trim()
+            if (remoteId.isEmpty() || title.isEmpty()) continue
+            val artist = item.optJSONObject("user")?.optString("name")?.trim()
+                ?.takeIf { it.isNotBlank() } ?: "Unknown artist"
+            val artwork = sanitizeHttpsUrl(
+                item.optJSONObject("artwork")?.optString("480x480")
+            )
+            val durationSec = item.optLong("duration", 0L)
+            list.add(
+                Track(
+                    id = "audius-$remoteId",
+                    title = title,
+                    artist = artist,
+                    album = item.optString("genre").trim().ifBlank { "Audius" },
+                    durationLabel = formatDurationMs(durationSec * 1000L),
+                    // Stable stream endpoint; ExoPlayer follows the redirect
+                    // to the signed audio URL, so nothing expiring is stored.
+                    streamUrl = "$AUDIUS_BASE_URL/tracks/$remoteId/stream" +
+                        "?app_name=$AUDIUS_APP_NAME",
+                    artSeed = "$remoteId$title".hashCode() and 0x7FFFFFFF,
+                    artworkUrl = artwork,
+                    source = MusicProvider.AUDIUS.id,
+                    remoteId = remoteId
                 )
             )
         }

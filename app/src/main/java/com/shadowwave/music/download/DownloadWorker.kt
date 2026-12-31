@@ -46,7 +46,7 @@ class DownloadWorker(
         // Only licensed-catalog tracks may be downloaded. YouTube tracks and
         // iTunes previews are preview-only; downloading them would break the
         // providers' terms, so refuse instead of saving a 30s clip as a song.
-        if (track.source == "youtube" || track.source == "itunes") {
+        if (track.source == "youtube" || track.source == "itunes" || track.source == "audius") {
             dao.updateProgress(contextId, trackId, DownloadState.FAILED.name, 0f)
             return@withContext Result.failure()
         }
