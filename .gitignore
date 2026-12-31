@@ -9,3 +9,8 @@ captures/
 .cxx/
 .env
 
+debug.keystore
+*.keystore
+*.jks
+google-services.json
+firebase-applet-config.json

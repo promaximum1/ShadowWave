@@ -90,7 +90,12 @@ class DownloadEngine(private val context: Context) {
             .setRequiresStorageNotLow(true)
             .build()
         val request = OneTimeWorkRequestBuilder<DownloadWorker>()
-            .setInputData(workDataOf(DownloadWorker.KEY_TRACK_ID to trackId))
+            .setInputData(
+                workDataOf(
+                    DownloadWorker.KEY_TRACK_ID to trackId,
+                    DownloadWorker.KEY_CONTEXT_ID to contextId
+                )
+            )
             .setConstraints(constraints)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .addTag("shadowwave-downloads")
@@ -108,10 +113,20 @@ class DownloadEngine(private val context: Context) {
             val wm = WorkManager.getInstance(context)
             for (trackId in trackIds) {
                 wm.cancelUniqueWork(DownloadWorker.uniqueName(contextId, trackId))
-                Storage.offlineFile(context, trackId).delete()
-                Storage.partialFile(context, trackId).delete()
             }
             dao.deleteContext(contextId)
+            // The offline file is shared by trackId: only delete it when no
+            // other context still claims this track as downloaded.
+            val remaining = dao.getAll()
+            for (trackId in trackIds) {
+                val stillDownloaded = remaining.any {
+                    it.trackId == trackId && it.state == DownloadState.DOWNLOADED.name
+                }
+                if (!stillDownloaded) {
+                    Storage.offlineFile(context, trackId).delete()
+                    Storage.partialFile(context, trackId).delete()
+                }
+            }
         }
     }
 
@@ -131,7 +146,7 @@ class DownloadEngine(private val context: Context) {
                 if (entity.state == DownloadState.DOWNLOADED.name &&
                     isLeaseExpired(entity.downloadedAtMs, entity.leaseDays, now)
                 ) {
-                    dao.updateProgress(entity.trackId, DownloadState.EXPIRED.name, 1f)
+                    dao.updateProgress(entity.contextId, entity.trackId, DownloadState.EXPIRED.name, 1f)
                 }
             }
         }

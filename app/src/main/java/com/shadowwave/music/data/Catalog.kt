@@ -15,7 +15,7 @@ data class Track(
     val artSeed: Int,
     /** Remote HTTPS thumbnail/cover art URL when provided by a music API. */
     val artworkUrl: String? = null,
-    /** Origin identifier, e.g. "youtube", "itunes", "bhariya", or "musicapi". */
+    /** Origin identifier: "youtube" or "itunes" (legacy sources are purged on launch). */
     val source: String = "youtube",
     /** Provider-specific ID used for lazy stream resolution or playlist actions (e.g. YouTube videoId). */
     val remoteId: String? = null

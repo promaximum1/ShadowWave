@@ -83,8 +83,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.shadowwave.music.data.Catalog
-import com.shadowwave.music.data.MassiveMusicRepository
-import com.shadowwave.music.data.MusicApiEngine
 import com.shadowwave.music.data.MusicProvider
 import com.shadowwave.music.data.RemoteMusicRepository
 import com.shadowwave.music.data.Track
@@ -558,7 +556,6 @@ fun HomeScreen(
 @Composable
 fun SearchScreen(vm: AppViewModel) {
     val provider by vm.searchProvider.collectAsState()
-    val engine by vm.searchEngine.collectAsState()
     val query by vm.remoteQuery.collectAsState()
     val remoteResults by vm.remoteResults.collectAsState()
     val isSearching by vm.remoteSearching.collectAsState()
@@ -598,22 +595,6 @@ fun SearchScreen(vm: AppViewModel) {
                         ),
                         modifier = Modifier.testTag("provider_chip_${item.id}")
                     )
-                }
-            }
-            if (provider == MusicProvider.MUSIC_API) {
-                Spacer(Modifier.height(6.dp))
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(MusicApiEngine.entries) { eng ->
-                        FilterChip(
-                            selected = engine == eng,
-                            onClick = { vm.selectMusicApiEngine(eng) },
-                            label = { Text(eng.label) },
-                            modifier = Modifier.testTag("engine_chip_${eng.queryValue}")
-                        )
-                    }
                 }
             }
             Text(
@@ -669,28 +650,6 @@ fun SearchScreen(vm: AppViewModel) {
 
         if (provider == MusicProvider.YOUTUBE && !youtubeConnected) {
             item { YouTubeConnectBanner(vm) }
-        } else if (provider == MusicProvider.MASSIVEMUSIC && !MassiveMusicRepository.hasCredentials()) {
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = ShadowColors.SurfaceRaised),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                ) {
-                    Column(Modifier.padding(14.dp)) {
-                        Text(
-                            "Configure MassiveMusic credentials",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "Add MASSIVEMUSIC_CONSUMER_KEY, MASSIVEMUSIC_CONSUMER_SECRET, and optional MASSIVEMUSIC_COUNTRY (e.g. US) in the AI Studio Secrets panel, then rebuild the app.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ShadowColors.Muted
-                        )
-                    }
-                }
-            }
         } else if (isSearching) {
             item {
                 Box(
@@ -1157,13 +1116,7 @@ fun NowPlayingScreen(vm: AppViewModel, onBack: () -> Unit) {
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(track.artist, color = ShadowColors.Muted,
                     style = MaterialTheme.typography.bodyMedium)
-                if (track.source == MusicProvider.MASSIVEMUSIC.id) {
-                    Text(
-                        "MassiveMusic (7digital) stream",
-                        color = ShadowColors.Emerald,
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                } else if (track.source == MusicProvider.ITUNES.id ||
+                if (track.source == MusicProvider.ITUNES.id ||
                     track.source == MusicProvider.YOUTUBE.id
                 ) {
                     Text(

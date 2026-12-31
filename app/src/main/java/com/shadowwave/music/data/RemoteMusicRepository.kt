@@ -17,36 +17,13 @@ enum class MusicProvider(val id: String, val label: String, val subtitle: String
     YOUTUBE(
         id = "youtube",
         label = "YouTube Music",
-        subtitle = "YouTube Data API v3 search, playlists & add-by-videoId (Google OAuth)"
-    ),
-    MASSIVEMUSIC(
-        id = "massivemusic",
-        label = "MassiveMusic",
-        subtitle = "MassiveMusic (7digital) catalog, artwork & OAuth 1.0a streaming"
+        subtitle = "YouTube Data API v3 search, playlists & add-by-videoId (Google OAuth). In-app audio is a matched 30s preview; open in YouTube Music for the full song."
     ),
     ITUNES(
         id = "itunes",
-        label = "iTunes (ytmdl)",
-        subtitle = "Metadata & artwork via ytmdl's iTunes provider with audio previews"
-    ),
-    BHARIYA(
-        id = "bhariya",
-        label = "BhariyaMusic",
-        subtitle = "BhariyaConnect/BhariyaMusic REST API (/prepare & /fetch)"
-    ),
-    MUSIC_API(
-        id = "musicapi",
-        label = "Music API",
-        subtitle = "mohd-baquir-qureshi/music-api (unofficial, deprecated)"
+        label = "iTunes",
+        subtitle = "Metadata, artwork & 30s audio previews via the iTunes Search API"
     )
-}
-
-enum class MusicApiEngine(val queryValue: String, val label: String) {
-    GAAMA("gaama", "Gaama"),
-    SEEVN("seevn", "Seevn"),
-    HUNJAMA("hunjama", "Hunjama"),
-    MTMUSIC("mtmusic", "MtMusic"),
-    WUNK("wunk", "Wunk")
 }
 
 sealed interface RemoteSearchResult {
@@ -55,19 +32,21 @@ sealed interface RemoteSearchResult {
 }
 
 /**
- * Fetches real songs, thumbnails, and playable HTTPS stream URLs from:
- *  - YouTube Data API v3 (primary, via YouTubeMusicRepository + Google OAuth)
- *  - iTunes Search API (keyless metadata & preview provider)
- *  - BhariyaConnect/BhariyaMusic (/music/api/prepare, /fetch, /audio)
- *  - mohd-baquir-qureshi/music-api (/search, /fetch)
+ * Lawful remote sources only:
+ *  - YouTube Data API v3 (official, via YouTubeMusicRepository + Google OAuth)
+ *    for search/playlists. It provides no audio stream, so in-app playback
+ *    uses a verified iTunes preview match and full songs open in YouTube Music.
+ *  - iTunes Search API (keyless metadata, artwork and 30s previews).
  *
- * No Spotify credentials, hardcoded API keys, or demo data are used.
+ * Unofficial full-song providers were removed: they streamed/downloaded
+ * protected music without a licence and sent queries to unknown servers.
+ * Full-track playback/downloads need a licensed catalog (for example the
+ * user's own backend) signing requests server-side; no API secret belongs
+ * in the APK.
  */
 object RemoteMusicRepository {
 
     private const val ITUNES_BASE_URL = "https://itunes.apple.com"
-    private const val BHARIYA_BASE_URL = "https://bhindi1.ddns.net"
-    private const val MUSIC_API_BASE_URL = "https://musicapi.x007.workers.dev"
 
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 15_000
@@ -75,8 +54,7 @@ object RemoteMusicRepository {
 
     suspend fun search(
         provider: MusicProvider,
-        query: String,
-        engine: MusicApiEngine = MusicApiEngine.GAAMA
+        query: String
     ): RemoteSearchResult = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) {
@@ -85,17 +63,8 @@ object RemoteMusicRepository {
         if (provider == MusicProvider.YOUTUBE) {
             return@withContext YouTubeMusicRepository.searchTracks(trimmed)
         }
-        if (provider == MusicProvider.MASSIVEMUSIC) {
-            return@withContext MassiveMusicRepository.searchTracks(trimmed)
-        }
         try {
-            val tracks = when (provider) {
-                MusicProvider.ITUNES -> searchItunes(trimmed)
-                MusicProvider.BHARIYA -> searchBhariya(trimmed)
-                MusicProvider.MUSIC_API -> searchMusicApi(trimmed, engine)
-                MusicProvider.YOUTUBE,
-                MusicProvider.MASSIVEMUSIC -> emptyList()
-            }
+            val tracks = searchItunes(trimmed)
             if (tracks.isEmpty()) {
                 RemoteSearchResult.Error("No tracks found on ${provider.label} for \"$trimmed\".")
             } else {
@@ -108,7 +77,7 @@ object RemoteMusicRepository {
     }
 
     /**
-     * Extracts real tracks from YouTube Music (default) or iTunes fallback.
+     * Starter catalog from YouTube Music (default) or iTunes fallback.
      */
     suspend fun fetchStarterCatalog(
         provider: MusicProvider = MusicProvider.YOUTUBE
@@ -139,42 +108,86 @@ object RemoteMusicRepository {
     }
 
     /**
-     * Resolves a fresh playable HTTPS stream URL for tracks whose API requires
-     * a secondary /fetch call (Music API) or has no direct audio stream (YouTube Music).
+     * Resolves a playable HTTPS preview URL. For YouTube tracks this is a
+     * *verified* iTunes match: the candidate title must substantially match
+     * the cleaned YouTube title and the artist must match the channel/title,
+     * otherwise nothing is returned instead of playing the wrong song.
      */
     suspend fun resolveStreamUrl(track: Track): String? = withContext(Dispatchers.IO) {
         sanitizeHttpsUrl(track.streamUrl)?.let { return@withContext it }
         try {
             when (track.source) {
-                MusicProvider.MASSIVEMUSIC.id -> {
-                    MassiveMusicRepository.resolveStreamUrl(track)
-                }
-                MusicProvider.YOUTUBE.id -> {
-                    val matchQuery = "${track.title} ${track.artist.substringBefore(",")}".trim()
-                    if (matchQuery.isEmpty()) return@withContext null
-                    searchItunes(matchQuery).firstOrNull()?.streamUrl
-                }
-                MusicProvider.MUSIC_API.id -> {
-                    val remoteId = track.remoteId?.takeIf { it.isNotBlank() } ?: return@withContext null
-                    val encodedId = encodeQuery(remoteId)
-                    val json = JSONObject(getText("$MUSIC_API_BASE_URL/fetch?id=$encodedId"))
-                    if (json.optInt("status", 200) !in 200..299) return@withContext null
-                    sanitizeHttpsUrl(json.optString("response").trim())
-                }
-                MusicProvider.BHARIYA.id -> {
-                    val remoteId = track.remoteId?.takeIf { it.isNotBlank() } ?: return@withContext null
-                    val encodedId = encodePathSegment(remoteId)
-                    val json = JSONObject(getText("$BHARIYA_BASE_URL/music/api/fetch/$encodedId"))
-                    val candidate = json.optString("audio_url")
-                        .ifBlank { json.optString("stream_url") }
-                        .ifBlank { "$BHARIYA_BASE_URL/music/api/audio/$encodedId" }
-                    sanitizeHttpsUrl(candidate)
-                }
+                MusicProvider.YOUTUBE.id -> findVerifiedPreview(track)?.streamUrl
                 else -> sanitizeHttpsUrl(track.streamUrl)
             }
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun findVerifiedPreview(track: Track): Track? {
+        val cleanTitle = cleanYouTubeTitle(track.title)
+        if (cleanTitle.isBlank()) return null
+        val channel = track.artist.substringBefore(",").trim()
+        val query = listOf(cleanTitle, channel.removeSuffix("- Topic").trim())
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+        val candidates = searchItunes(query)
+        return candidates
+            .map { it to matchScore(cleanTitle, channel, it) }
+            .filter { (_, score) -> score >= MIN_MATCH_SCORE }
+            .maxByOrNull { (_, score) -> score }
+            ?.first
+    }
+
+    private const val MIN_MATCH_SCORE = 0.65
+
+    /** 0..1 similarity: title overlap weighted most, artist must also agree. */
+    private fun matchScore(cleanTitle: String, channel: String, candidate: Track): Double {
+        val titleScore = tokenOverlap(normalize(cleanTitle), normalize(candidate.title))
+        if (titleScore < 0.6) return 0.0
+        val channelNorm = normalize(channel.removeSuffix("- Topic"))
+        val artistNorm = normalize(candidate.artist)
+        val artistScore = when {
+            channelNorm.isBlank() -> 0.5
+            channelNorm == artistNorm -> 1.0
+            channelNorm.contains(artistNorm) || artistNorm.contains(channelNorm) -> 0.9
+            else -> tokenOverlap(channelNorm, artistNorm)
+        }
+        // The artist often appears inside the YouTube title itself
+        // ("Artist - Song (Official Video)"), which cleanYouTubeTitle keeps.
+        val artistInTitle = if (artistNorm.isNotBlank() &&
+            normalize(cleanTitle).contains(artistNorm)
+        ) 0.9 else 0.0
+        val bestArtist = maxOf(artistScore, artistInTitle)
+        if (bestArtist < 0.4) return 0.0
+        return titleScore * 0.7 + bestArtist * 0.3
+    }
+
+    private fun cleanYouTubeTitle(raw: String): String =
+        raw.replace(Regex("\\[[^]]*]"), " ")
+            .replace(
+                Regex(
+                    "\\((?i)[^)]*(official|video|audio|lyrics?|visualizer|hd|4k|remaster)[^)]*\\)"
+                ),
+                " "
+            )
+            .replace(Regex("(?i)\\b(official\\s+)?(music\\s+)?(video|audio|lyrics?|visualizer)\\b"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim(' ', '-', '|')
+
+    private fun normalize(value: String): String =
+        value.lowercase()
+            .replace(Regex("[^a-z0-9 ]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun tokenOverlap(a: String, b: String): Double {
+        val aTokens = a.split(' ').filter { it.isNotBlank() }.toSet()
+        val bTokens = b.split(' ').filter { it.isNotBlank() }.toSet()
+        if (aTokens.isEmpty() || bTokens.isEmpty()) return 0.0
+        val shared = aTokens.intersect(bTokens).size
+        return shared.toDouble() / maxOf(aTokens.size, bTokens.size)
     }
 
     sealed interface LyricsResult {
@@ -183,7 +196,7 @@ object RemoteMusicRepository {
     }
 
     /**
-     * Fetches real lyrics via LRCLIB (keyless public lyrics API).
+     * Fetches lyrics via LRCLIB (keyless public lyrics API).
      */
     suspend fun fetchLyrics(track: Track): LyricsResult = withContext(Dispatchers.IO) {
         val primaryArtist = track.artist.substringBefore(",").trim()
@@ -211,7 +224,7 @@ object RemoteMusicRepository {
             .filter { it.isNotBlank() }
             .joinToString("\n")
 
-    // -- iTunes Search API (ytmdl metadata provider) -------------------------
+    // -- iTunes Search API ---------------------------------------------------
 
     private fun searchItunes(query: String): List<Track> {
         val url = "$ITUNES_BASE_URL/search?term=${encodeQuery(query)}&media=music&entity=song&limit=25"
@@ -251,95 +264,6 @@ object RemoteMusicRepository {
         return list
     }
 
-    // -- BhariyaConnect/BhariyaMusic ----------------------------------------
-
-    private fun searchBhariya(query: String): List<Track> {
-        val encodedQuery = encodePathSegment(query)
-        val prepareBody = getText("$BHARIYA_BASE_URL/music/api/prepare/$encodedQuery")
-        val prepareJson = JSONObject(prepareBody)
-        val songId = prepareJson.optString("song_id")
-            .ifBlank { prepareJson.optString("id") }
-            .ifBlank { prepareJson.optString("songId") }
-            .trim()
-        if (songId.isEmpty()) return emptyList()
-
-        val encodedId = encodePathSegment(songId)
-        val fetchJson = JSONObject(getText("$BHARIYA_BASE_URL/music/api/fetch/$encodedId"))
-        val title = fetchJson.optString("title")
-            .ifBlank { fetchJson.optString("name") }
-            .ifBlank { query }
-            .trim()
-        val artist = fetchJson.optString("artist")
-            .ifBlank { fetchJson.optString("channel") }
-            .ifBlank { "BhariyaMusic" }
-            .trim()
-        val album = fetchJson.optString("album")
-            .ifBlank { "BhariyaMusic API" }
-            .trim()
-        val duration = fetchJson.optString("duration").trim().ifBlank { "--:--" }
-        val thumbnail = sanitizeHttpsUrl(
-            fetchJson.optString("thumbnail")
-                .ifBlank { fetchJson.optString("img") }
-                .ifBlank { fetchJson.optString("image") }
-        )
-        val audioUrl = sanitizeHttpsUrl(
-            fetchJson.optString("audio_url")
-                .ifBlank { fetchJson.optString("stream_url") }
-                .ifBlank { fetchJson.optString("url") }
-                .ifBlank { "$BHARIYA_BASE_URL/music/api/audio/$encodedId" }
-        ) ?: return emptyList()
-
-        return listOf(
-            Track(
-                id = "bhariya-${songId.hashCode().toUInt()}",
-                title = title,
-                artist = artist,
-                album = album,
-                durationLabel = duration,
-                streamUrl = audioUrl,
-                artSeed = songId.hashCode() and 0x7FFFFFFF,
-                artworkUrl = thumbnail,
-                source = MusicProvider.BHARIYA.id,
-                remoteId = songId
-            )
-        )
-    }
-
-    // -- mohd-baquir-qureshi/music-api --------------------------------------
-
-    private fun searchMusicApi(query: String, engine: MusicApiEngine): List<Track> {
-        val url = "$MUSIC_API_BASE_URL/search?q=${encodeQuery(query)}&searchEngine=${encodeQuery(engine.queryValue)}"
-        val root = JSONObject(getText(url))
-        val arr = root.optJSONArray("response") ?: return emptyList()
-        val list = mutableListOf<Track>()
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i) ?: continue
-            val remoteId = item.optString("id").trim()
-            val title = item.optString("title").trim()
-            if (remoteId.isEmpty() || title.isEmpty()) continue
-            val thumb = sanitizeHttpsUrl(
-                item.optString("img").ifBlank { item.optString("image") }
-            )
-            val safeKey = remoteId.hashCode() and 0x7FFFFFFF
-            list.add(
-                Track(
-                    id = "musicapi-${engine.queryValue}-$safeKey",
-                    title = title,
-                    artist = engine.label,
-                    album = "Music API",
-                    durationLabel = "Stream",
-                    // Resolved lazily via /fetch?id=... when played or downloaded.
-                    streamUrl = "",
-                    artSeed = safeKey,
-                    artworkUrl = thumb,
-                    source = MusicProvider.MUSIC_API.id,
-                    remoteId = remoteId
-                )
-            )
-        }
-        return list
-    }
-
     // -- Networking helpers --------------------------------------------------
 
     private class HttpStatusException(val code: Int, val serverMessage: String? = null) :
@@ -349,13 +273,13 @@ object RemoteMusicRepository {
 
     private fun getText(urlString: String): String {
         val safeUrl = sanitizeHttpsUrl(urlString)
-            ?: throw IllegalArgumentException("Blocked non-HTTPS URL: $urlString")
+            ?: throw IllegalArgumentException("Blocked non-HTTPS URL")
         val conn = (URL(safeUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "ShadowWave/1.0 (Android)")
+            setRequestProperty("User-Agent", "ShadowWave/1.1 (Android)")
         }
         return try {
             val code = conn.responseCode
@@ -422,9 +346,6 @@ object RemoteMusicRepository {
     private fun encodeQuery(value: String): String =
         URLEncoder.encode(value, Charsets.UTF_8.name())
 
-    private fun encodePathSegment(value: String): String =
-        URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")
-
     private fun formatDurationMs(ms: Long): String {
         if (ms <= 0L) return "--:--"
         val totalSec = ms / 1000L
@@ -433,40 +354,19 @@ object RemoteMusicRepository {
 
     private fun friendlyError(provider: MusicProvider, error: Exception): String {
         val detail = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
-        when (error) {
+        return when (error) {
             is UnknownHostException ->
-                return "No internet connection or ${provider.label} could not be reached. Check your connection and retry."
+                "No internet connection or ${provider.label} could not be reached. Check your connection and retry."
             is SocketTimeoutException ->
-                return "${provider.label} timed out. Please try again in a moment."
+                "${provider.label} timed out. Please try again in a moment."
             is ConnectException ->
-                return "Could not connect to ${provider.label}. The server may be temporarily unavailable."
+                "Could not connect to ${provider.label}. The server may be temporarily unavailable."
             is HttpStatusException -> {
-                val serverDetail = error.serverMessage?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
-                return when (provider) {
-                    MusicProvider.YOUTUBE ->
-                        "YouTube Data API error (HTTP ${error.code}$serverDetail). Check your Google OAuth connection."
-                    MusicProvider.MASSIVEMUSIC ->
-                        "MassiveMusic error (HTTP ${error.code}$serverDetail). Verify your MassiveMusic Secrets."
-                    MusicProvider.BHARIYA ->
-                        "BhariyaMusic server returned an error (HTTP ${error.code}$serverDetail). Try YouTube Music or iTunes (ytmdl)."
-                    MusicProvider.MUSIC_API ->
-                        "Music API (deprecated worker) returned an error (HTTP ${error.code}$serverDetail). Try YouTube Music or iTunes (ytmdl)."
-                    MusicProvider.ITUNES ->
-                        "iTunes search failed (HTTP ${error.code}$serverDetail). Please try again shortly."
-                }
+                val serverDetail = error.serverMessage?.takeIf { it.isNotBlank() }
+                    ?.let { ": $it" }.orEmpty()
+                "${provider.label} error (HTTP ${error.code}$serverDetail). Please try again shortly."
             }
-        }
-        return when (provider) {
-            MusicProvider.YOUTUBE ->
-                "YouTube search failed ($detail). Reconnect your YouTube account and try again."
-            MusicProvider.MASSIVEMUSIC ->
-                "MassiveMusic request failed ($detail). Verify MASSIVEMUSIC_CONSUMER_KEY and MASSIVEMUSIC_CONSUMER_SECRET in the Secrets panel."
-            MusicProvider.BHARIYA ->
-                "Could not reach BhariyaMusic server ($detail). Try YouTube Music or iTunes (ytmdl)."
-            MusicProvider.MUSIC_API ->
-                "Could not reach Music API (deprecated worker) ($detail). Try YouTube Music or iTunes (ytmdl)."
-            MusicProvider.ITUNES ->
-                "Search failed on iTunes ($detail). Check your internet connection and try again."
+            else -> "Search failed on ${provider.label} ($detail). Check your internet connection and try again."
         }
     }
 }

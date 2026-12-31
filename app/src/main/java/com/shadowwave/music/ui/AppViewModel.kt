@@ -7,7 +7,6 @@ import androidx.lifecycle.viewModelScope
 import com.shadowwave.music.data.Catalog
 import com.shadowwave.music.data.DownloadEntity
 import com.shadowwave.music.data.LikedEntity
-import com.shadowwave.music.data.MusicApiEngine
 import com.shadowwave.music.data.MusicProvider
 import com.shadowwave.music.data.RemoteMusicRepository
 import com.shadowwave.music.data.RemoteSearchResult
@@ -37,6 +36,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 /**
@@ -76,9 +79,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // -- Remote discovery state ----------------------------------------------
     private val _searchProvider = MutableStateFlow(MusicProvider.YOUTUBE)
     val searchProvider: StateFlow<MusicProvider> = _searchProvider
-
-    private val _searchEngine = MutableStateFlow(MusicApiEngine.GAAMA)
-    val searchEngine: StateFlow<MusicApiEngine> = _searchEngine
 
     private val _remoteQuery = MutableStateFlow("lofi")
     val remoteQuery: StateFlow<String> = _remoteQuery
@@ -129,6 +129,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _ytPlaylistLoading = MutableStateFlow(false)
     val ytPlaylistLoading: StateFlow<Boolean> = _ytPlaylistLoading
 
+    private var searchJob: Job? = null
+    private var lyricsJob: Job? = null
+    private var ytPlaylistJob: Job? = null
+
     private var activeQueue: List<Track> = emptyList()
     private var activeQueueIndex: Int = -1
 
@@ -145,13 +149,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refreshBlocker()
         viewModelScope.launch {
             while (true) {
-                player.publish()
-                delay(500)
+                // Position only moves while playing; the player listener
+                // publishes state changes, so don't poll when paused.
+                if (playerSnapshot.value.isPlaying) player.publish()
+                delay(if (playerSnapshot.value.isPlaying) 500 else 2_000)
             }
         }
         // Purge any legacy Spotify or demo/catalog rows and mirror persisted tracks into Catalog.
         viewModelScope.launch {
-            db.importedTracks().deleteBySources(listOf("spotify", "catalog"))
+            db.importedTracks().deleteBySources(
+                listOf("spotify", "catalog", "bhariya", "musicapi", "massivemusic")
+            )
             val existing = db.importedTracks().getAll()
             if (existing.isNotEmpty()) {
                 Catalog.registerTracks(existing.map { it.toTrack() })
@@ -236,6 +244,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun ensureInitialRemoteLoaded() {
         if (_hasLoadedInitialRemote.value) return
         _hasLoadedInitialRemote.value = true
+        if (_searchProvider.value == MusicProvider.YOUTUBE &&
+            !YouTubeMusicRepository.isConnected()
+        ) {
+            // First launch without Google connected: show iTunes previews
+            // instead of an empty screen with a connect error.
+            _searchProvider.value = MusicProvider.ITUNES
+        }
         searchRemote(_remoteQuery.value)
     }
 
@@ -247,28 +262,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _searchProvider.value = provider
         _remoteError.value = null
         if (_remoteQuery.value.isNotBlank()) {
-            searchRemote(_remoteQuery.value, provider, _searchEngine.value)
-        }
-    }
-
-    fun selectMusicApiEngine(engine: MusicApiEngine) {
-        _searchEngine.value = engine
-        if (_searchProvider.value == MusicProvider.MUSIC_API && _remoteQuery.value.isNotBlank()) {
-            searchRemote(_remoteQuery.value, MusicProvider.MUSIC_API, engine)
+            searchRemote(_remoteQuery.value, provider)
         }
     }
 
     fun searchRemote(
         query: String = _remoteQuery.value,
-        provider: MusicProvider = _searchProvider.value,
-        engine: MusicApiEngine = _searchEngine.value
+        provider: MusicProvider = _searchProvider.value
     ) {
         _remoteQuery.value = query
         _remoteError.value = null
         _statusNotice.value = null
         _remoteSearching.value = true
-        viewModelScope.launch {
-            when (val result = RemoteMusicRepository.search(provider, query, engine)) {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            when (val result = RemoteMusicRepository.search(provider, query)) {
                 is RemoteSearchResult.Success -> {
                     _remoteResults.value = result.tracks
                     _remoteError.value = null
@@ -297,12 +305,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 track
             }
             Catalog.registerTracks(listOf(resolved))
-            db.importedTracks().upsertAll(listOf(resolved.toImportedEntity()))
+            // Persist YouTube tracks without the preview URL: it is re-resolved
+            // (and re-verified) on play, never stored in the database/backup.
+            val toPersist = if (resolved.source == MusicProvider.YOUTUBE.id) {
+                resolved.copy(streamUrl = "")
+            } else {
+                resolved
+            }
+            db.importedTracks().upsertAll(listOf(toPersist.toImportedEntity()))
             _remoteResults.value = _remoteResults.value.map {
                 if (it.id == resolved.id) resolved else it
             }
             _statusNotice.value = if (streamMissing) {
-                "Imported \"${resolved.title}\", but no audio preview could be resolved yet."
+                "Imported \"${resolved.title}\", but no verified preview match was found yet."
             } else {
                 "Imported \"${resolved.title}\""
             }
@@ -342,7 +357,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _lyricsLoading.value = true
         _lyricsText.value = null
         _lyricsError.value = null
-        viewModelScope.launch {
+        lyricsJob?.cancel()
+        lyricsJob = viewModelScope.launch {
             when (val res = RemoteMusicRepository.fetchLyrics(track)) {
                 is RemoteMusicRepository.LyricsResult.Found -> {
                     _lyricsText.value = res.text
@@ -372,9 +388,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _statusNotice.value = "Connected to YouTube Music. Extracting your songs & playlists..."
         refreshYouTubePlaylists()
         syncStarterCatalog(MusicProvider.YOUTUBE)
-        if (_searchProvider.value == MusicProvider.YOUTUBE && _remoteQuery.value.isNotBlank()) {
-            searchRemote(_remoteQuery.value, MusicProvider.YOUTUBE)
-        }
+        // No extra search here: each search.list costs 100 quota units and
+        // the starter catalog already populates Home.
     }
 
     fun onYouTubeAuthError(message: String) {
@@ -424,7 +439,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ytPlaylistLoading.value = true
         _ytPlaylistTracks.value = emptyList()
         _youtubeError.value = null
-        viewModelScope.launch {
+        ytPlaylistJob?.cancel()
+        ytPlaylistJob = viewModelScope.launch {
             when (val res = YouTubeMusicRepository.fetchPlaylistItems(playlistId)) {
                 is YouTubeResult.Success -> {
                     _ytPlaylistTracks.value = res.data
@@ -543,79 +559,73 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun playTracks(tracks: List<Track>, startIndex: Int) {
         if (tracks.isEmpty()) return
         val safeIndex = startIndex.coerceIn(0, tracks.lastIndex)
-        activeQueue = tracks
-        activeQueueIndex = safeIndex
         Catalog.registerTracks(tracks)
         val clicked = tracks[safeIndex]
-        if (clicked.streamUrl.isBlank()) {
-            _statusNotice.value = "Resolving audio for \"${clicked.title}\"..."
-            viewModelScope.launch {
-                val resolvedUrl = RemoteMusicRepository.resolveStreamUrl(clicked)
-                if (resolvedUrl.isNullOrBlank()) {
-                    _statusNotice.value = "No playable preview available for \"${clicked.title}\"."
-                    return@launch
-                }
-                val updated = clicked.copy(streamUrl = resolvedUrl)
-                Catalog.registerTracks(listOf(updated))
-                val patchedList = activeQueue.toMutableList().apply {
-                    val idx = indexOfFirst { it.id == updated.id }
-                    if (idx >= 0) set(idx, updated)
-                }
-                activeQueue = patchedList
-                if (importedTracks.value.any { it.id == updated.id }) {
-                    db.importedTracks().upsertAll(listOf(updated.toImportedEntity()))
-                }
-                _statusNotice.value = null
-                dispatch(Event.PlayQueue(patchedList.map { it.id }, safeIndex))
-            }
+        if (tracks.none { it.streamUrl.isBlank() }) {
+            activeQueue = tracks
+            activeQueueIndex = safeIndex
+            dispatch(Event.PlayQueue(tracks.map { it.id }, safeIndex))
             return
         }
-        dispatch(Event.PlayQueue(tracks.map { it.id }, safeIndex))
+        // Resolve the whole queue up front (verified previews for YouTube
+        // tracks) so Next/auto-advance don't collapse to a single song.
+        _statusNotice.value = "Resolving audio for \"${clicked.title}\"..."
+        viewModelScope.launch {
+            val resolved = coroutineScope {
+                tracks.map { track ->
+                    async {
+                        if (track.streamUrl.isNotBlank()) track
+                        else RemoteMusicRepository.resolveStreamUrl(track)
+                            ?.let { track.copy(streamUrl = it) } ?: track
+                    }
+                }.awaitAll()
+            }
+            val playable = resolved.filter { it.streamUrl.isNotBlank() }
+            if (playable.isEmpty()) {
+                _statusNotice.value =
+                    "No verified preview match for \"${clicked.title}\". Open it in YouTube Music for the full song."
+                return@launch
+            }
+            Catalog.registerTracks(resolved)
+            activeQueue = playable
+            val startAt = playable.indexOfFirst { it.id == clicked.id }
+                .takeIf { it >= 0 } ?: 0
+            activeQueueIndex = startAt
+            if (playable.size < resolved.size) {
+                _statusNotice.value =
+                    "${resolved.size - playable.size} track(s) had no verified preview and were skipped."
+            } else {
+                _statusNotice.value = null
+            }
+            dispatch(Event.PlayQueue(playable.map { it.id }, startAt))
+        }
     }
 
     fun togglePlayPause() = dispatch(Event.TogglePlayPause)
 
-    fun next() {
-        val currentIdx = currentQueuePosition()
-        if (activeQueue.isNotEmpty() && currentIdx in activeQueue.indices) {
-            val nextIdx = (currentIdx + 1) % activeQueue.size
-            val candidate = activeQueue[nextIdx]
-            if (candidate.streamUrl.isBlank()) {
-                playTracks(activeQueue, nextIdx)
-                return
-            }
-        }
-        dispatch(Event.Next)
-    }
+    fun next() = dispatch(Event.Next)
 
-    fun previous() {
-        val currentIdx = currentQueuePosition()
-        if (activeQueue.isNotEmpty() && currentIdx in activeQueue.indices) {
-            val prevIdx = if (currentIdx - 1 < 0) activeQueue.lastIndex else currentIdx - 1
-            val candidate = activeQueue[prevIdx]
-            if (candidate.streamUrl.isBlank()) {
-                playTracks(activeQueue, prevIdx)
-                return
-            }
-        }
-        dispatch(Event.Previous)
-    }
+    fun previous() = dispatch(Event.Previous)
 
-    private fun currentQueuePosition(): Int {
-        val playingId = playerSnapshot.value.currentTrackId
-        if (playingId != null) {
-            val idx = activeQueue.indexOfFirst { it.id == playingId }
-            if (idx >= 0) return idx
-        }
-        return activeQueueIndex
-    }
     fun toggleShuffle() = dispatch(Event.ToggleShuffle)
     fun cycleRepeat() = dispatch(Event.CycleRepeat)
     fun seekTo(ms: Long) = dispatch(Event.SeekTo(ms))
 
     fun downloadContext(contextId: String, trackIds: List<String>) {
+        // Preview-only sources (YouTube/iTunes) must not be downloaded.
+        // Offline downloads unlock when a licensed catalog is connected.
+        val downloadable = trackIds.filter { id ->
+            val source = Catalog.track(id)?.source
+            source != null && source != MusicProvider.YOUTUBE.id &&
+                source != MusicProvider.ITUNES.id
+        }
+        if (downloadable.isEmpty()) {
+            _statusNotice.value =
+                "Offline downloads need a licensed catalog. YouTube tracks and iTunes previews can't be downloaded."
+            return
+        }
         refreshBlocker()
-        dispatch(Event.DownloadContext(contextId, trackIds))
+        dispatch(Event.DownloadContext(contextId, downloadable))
     }
 
     fun removeContext(contextId: String) = dispatch(Event.RemoveContext(contextId))

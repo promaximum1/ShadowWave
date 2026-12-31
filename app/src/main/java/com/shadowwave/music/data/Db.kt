@@ -65,14 +65,20 @@ interface DownloadDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: DownloadEntity)
 
-    @Query("UPDATE downloads SET state = :state, progress = :progress WHERE trackId = :trackId")
-    suspend fun updateProgress(trackId: String, state: String, progress: Float)
+    @Query(
+        "UPDATE downloads SET state = :state, progress = :progress " +
+            "WHERE contextId = :contextId AND trackId = :trackId"
+    )
+    suspend fun updateProgress(contextId: String, trackId: String, state: String, progress: Float)
 
     @Query(
         "UPDATE downloads SET state = :state, progress = 1.0, filePath = :path, " +
-            "sizeBytes = :size, downloadedAtMs = :at WHERE trackId = :trackId"
+            "sizeBytes = :size, downloadedAtMs = :at " +
+            "WHERE contextId = :contextId AND trackId = :trackId"
     )
-    suspend fun markDownloaded(trackId: String, state: String, path: String, size: Long, at: Long)
+    suspend fun markDownloaded(
+        contextId: String, trackId: String, state: String, path: String, size: Long, at: Long
+    )
 
     @Query("DELETE FROM downloads WHERE contextId = :contextId")
     suspend fun deleteContext(contextId: String)
